@@ -1,13 +1,13 @@
 ------------------------------------------------------------
 
 -- EDIT ME
--- Chillhub v4 — ported to Chillui 
+-- Chillhub v9 — ported to Chillui (Obsidian addons removed)
 
 ------------------------------------------------------------
 
-local UPDATE_VERSION = "10"
+local UPDATE_VERSION = "11"
 
-local UPDATE_NOTES   = "twisted and stuff way more settings for techs"
+local UPDATE_NOTES   = "Added server side invis BETA, removed some bloated techs that no one uses lol, NO DASH CD OP, input values for stuff like speed,fly,jump increased for qol, "
 
 ------------------------------------------------------------
 
@@ -67,7 +67,6 @@ local V3 = {
     Render = { Trees=true, Rocks=true, Props=true, Clutter=true, Effects=true, Lights=true, Decals=true, Terrain=true, Sky=true },
     Sniper = { Enabled=false, ShowFOV=true, Color=ACCENT, Radius=160, Smooth=70, Part="Head", ScopedOnly=true, LineOfSight=true, AutoShoot=false, Delay=250 },
     AntiHit = { Enabled=false, Radius=45, Cooldown=1.5 },
-    Invisible = false,
 }
 
 ------------------------------------------------------------
@@ -259,502 +258,6 @@ end
 
 ------------------------------------------------------------
 
--- Twin Fangs Void Kill — script scope so the Combat tab toggle and the
-
--- Macros animation hook can both use it.
-
-local twinFangsVoidActive = false
-
--- How long we pin everyone down in the void. Driven by the slider, with a
-
--- fallback so things still work before the UI is built.
-
-local TWIN_FANGS_HOLD_DEFAULT = 2.0
-
-local function twinFangsVoidHoldTime()
-
-    local o = Options and Options.TwinFangs_Hold
-
-    local v = o and tonumber(o.Value)
-
-    return v or TWIN_FANGS_HOLD_DEFAULT
-
-end
-
--- Collect every alive player (no radius — Twin Fangs hits everyone).
-
-local function twinFangsCollectTargets(origin)
-
-    local list = {}
-
-    for _, plr in Players:GetPlayers() do
-
-        if plr ~= LocalPlayer then
-
-            local char = plr.Character
-
-            local hrp  = char and char:FindFirstChild("HumanoidRootPart")
-
-            local hum  = char and char:FindFirstChildOfClass("Humanoid")
-
-            if hrp and hum and hum.Health > 0 then
-
-                list[#list+1] = { hrp = hrp, hum = hum, dist = (hrp.Position - origin).Magnitude }
-
-            end
-
-        end
-
-    end
-
-    table.sort(list, function(a, b) return a.dist < b.dist end)
-
-    return list
-
-end
-
--- Drop everyone into the void: pop them just above the kill plane and shove
-
--- them straight down so they actually fall through it. If the game tries to
-
--- snap one back up, we shove them over the edge again.
-
-local function twinFangsSendToVoid(list, duration)
-
-    local root  = getRoot()
-
-    local base  = root and root.Position or Vector3.zero
-
-    local killY = workspace.FallenPartsDestroyHeight
-
-    local held  = {}
-
-    local DROP_SPEED = 400
-
-    local LIP_HEIGHT = 30 -- above the kill plane, so the fall is visible
-
-    duration = duration or twinFangsVoidHoldTime()
-
-    for i, t in ipairs(list) do
-
-        local hrp = t.hrp
-
-        if hrp and hrp.Parent then
-
-            held[#held+1] = {
-
-                hrp = hrp,
-
-                lip = CFrame.new(base.X + (i - 1) * 4, killY + LIP_HEIGHT, base.Z),
-
-            }
-
-        end
-
-    end
-
-    if #held == 0 then return end
-
-    -- first shove: line them up over the void and push them down
-
-    for _, h in ipairs(held) do
-
-        if h.hrp.Parent then
-
-            h.hrp.Anchored = false
-
-            h.hrp.AssemblyLinearVelocity = Vector3.zero
-
-            h.hrp.CFrame = h.lip
-
-            h.hrp.AssemblyLinearVelocity = Vector3.new(0, -DROP_SPEED, 0)
-
-            h.hrp.AssemblyAngularVelocity = Vector3.new(8, 12, 5)
-
-        end
-
-    end
-
-    task.spawn(function()
-
-        local t0 = os.clock()
-
-        while os.clock() - t0 < duration do
-
-            local anyAlive = false
-
-            for _, h in ipairs(held) do
-
-                local hrp = h.hrp
-
-                if hrp.Parent then
-
-                    anyAlive = true
-
-                    if hrp.Position.Y > killY + LIP_HEIGHT + 25 then
-
-                        -- snapped back up onto the map: throw them back over
-
-                        hrp.CFrame = h.lip
-
-                        hrp.AssemblyLinearVelocity = Vector3.new(0, -DROP_SPEED, 0)
-
-                    elseif hrp.AssemblyLinearVelocity.Y > -DROP_SPEED then
-
-                        hrp.AssemblyLinearVelocity = Vector3.new(0, -DROP_SPEED, 0)
-
-                    end
-
-                end
-
-            end
-
-            if not anyAlive then break end
-
-            RunService.Heartbeat:Wait()
-
-        end
-
-    end)
-
-end
-
--- Ride down to just above the death zone with the targets, holding there while
-
--- they drop, then glide back out. Safety net: we're anchored the whole time,
-
--- we hover above FallenPartsDestroyHeight, a watchdog snaps us home the instant
-
--- we take damage or drop near the kill plane, and a hard-fail timer restores
-
--- us no matter what.
-
-local function twinFangsVoidDive(originCF, holdTime)
-
-    holdTime = holdTime or twinFangsVoidHoldTime()
-
-    task.spawn(function()
-
-        local root = getRoot()
-
-        local hum  = getHumanoid()
-
-        if not root or not hum or hum.Health <= 0 or not originCF then return end
-
-        local diveRoot    = root
-
-        local diveHum     = hum
-
-        local startHealth = hum.Health
-
-        local startPos    = originCF.Position
-
-        local killY       = workspace.FallenPartsDestroyHeight
-
-        local divePos     = Vector3.new(startPos.X, killY + 12, startPos.Z)
-
-        local wasAnchored = diveRoot.Anchored
-
-        local done        = false
-
-        local watchdog
-
-        local function restore()
-
-            if done then return end
-
-            done = true
-
-            if watchdog then pcall(function() watchdog:Disconnect() end) end
-
-            local r = getRoot()
-
-            if not r or r ~= diveRoot then return end
-
-            r.AssemblyLinearVelocity = Vector3.zero
-
-            r.CFrame = originCF
-
-            r.Anchored = wasAnchored
-
-            local h = getHumanoid()
-
-            if h and h.Health > 0 then
-
-                local st = h:GetState()
-
-                if st == Enum.HumanoidStateType.Physics
-
-                    or st == Enum.HumanoidStateType.Ragdoll
-
-                    or st == Enum.HumanoidStateType.FallingDown
-
-                    or st == Enum.HumanoidStateType.Freefall then
-
-                    h:ChangeState(Enum.HumanoidStateType.GettingUp)
-
-                end
-
-            end
-
-        end
-
-        local function holdAt(pos)
-
-            if done then return false end
-
-            local r = getRoot()
-
-            if not r or r ~= diveRoot then return false end
-
-            -- hard floor: never let the root cross into the kill plane
-
-            if pos.Y < killY + 8 then pos = Vector3.new(pos.X, killY + 8, pos.Z) end
-
-            r.AssemblyLinearVelocity = Vector3.zero
-
-            r.Anchored = true
-
-            r.CFrame = CFrame.new(pos)
-
-            return true
-
-        end
-
-        -- smooth fast drop
-
-        if not holdAt(startPos) then return end
-
-        watchdog = RunService.Heartbeat:Connect(function()
-
-            if done then return end
-
-            local r = getRoot()
-
-            if not r or r ~= diveRoot or diveHum.Health <= 0 then
-
-                restore()
-
-                return
-
-            end
-
-            if diveHum.Health < startHealth or r.Position.Y < killY + 8 then
-
-                restore()
-
-            end
-
-        end)
-
-        local t0 = os.clock()
-
-        while not done do
-
-            local a = math.clamp((os.clock() - t0) / 0.18, 0, 1)
-
-            local e = a * a * (3 - 2 * a)
-
-            if not holdAt(startPos:Lerp(divePos, e)) then return end
-
-            if a >= 1 then break end
-
-            RunService.Heartbeat:Wait()
-
-        end
-
-        task.delay(holdTime + 1.5, restore) -- fail-safe
-
-        task.wait(holdTime)                 -- stay down the whole hold window
-
-        -- smooth climb back
-
-        local t1 = os.clock()
-
-        while not done do
-
-            local a = math.clamp((os.clock() - t1) / 0.2, 0, 1)
-
-            local e = a * a * (3 - 2 * a)
-
-            if not holdAt(divePos:Lerp(startPos, e)) then return end
-
-            if a >= 1 then break end
-
-            RunService.Heartbeat:Wait()
-
-        end
-
-        restore()
-
-    end)
-
-end
-
--- Glue ourselves onto the target's back, facing their back, so the swing
-
--- overlaps them. Returns false if the target is gone.
-
-local function twinFangsAttachBack(hrp)
-
-    local root = getRoot()
-
-    if not root or not hrp or not hrp.Parent then return false end
-
-    local tp = hrp.Position
-
-    local look = hrp.CFrame.LookVector
-
-    local flat = Vector3.new(look.X, 0, look.Z)
-
-    if flat.Magnitude < 0.01 then
-
-        flat = Vector3.new(root.Position.X - tp.X, 0, root.Position.Z - tp.Z)
-
-    end
-
-    if flat.Magnitude < 0.01 then flat = Vector3.new(0, 0, -1) end
-
-    flat = flat.Unit
-
-    -- 2.2 studs behind their back, same height, facing them
-
-    local pos = Vector3.new(tp.X, tp.Y, tp.Z) - flat * 2.2
-
-    root.AssemblyLinearVelocity = Vector3.zero
-
-    root.CFrame = CFrame.lookAt(pos, Vector3.new(tp.X, tp.Y, tp.Z))
-
-    return true
-
-end
-
--- Stay stuck to their back for the whole slash window.
-
-local function twinFangsHoldBack(hrp, seconds)
-
-    local t0 = os.clock()
-
-    local ok = true
-
-    while ok and os.clock() - t0 < seconds do
-
-        ok = twinFangsAttachBack(hrp)
-
-        if ok then RunService.Heartbeat:Wait() end
-
-    end
-
-end
-
--- Slash by slash: stick to each target's back while the swing plays, then once
-
--- the animation is fully done, drag everyone to the edge of the death zone.
-
-local function runTwinFangsVoidKill(track)
-
-    if not twinFangsVoidActive then return end  -- gate: toggle in combat tab
-
-    if _G.ChillTwinFangsRunning then return end
-
-    _G.ChillTwinFangsRunning = true
-
-    task.spawn(function()
-
-        local ok, err = pcall(function()
-
-            local root = getRoot()
-
-            if not root then return end
-
-            waitMs(60) -- let the swing begin
-
-            if not twinFangsVoidActive then return end
-
-            root = getRoot()
-
-            if not root then return end
-
-            local targets = twinFangsCollectTargets(root.Position)
-
-            if #targets == 0 then return end
-
-            local slashes = math.max(#targets, 3)
-
-            local step    = 0.3 -- one back-attach every 0.3s
-
-            for i = 1, slashes do
-
-                if not twinFangsVoidActive then return end
-
-                if track and not track.IsPlaying then break end
-
-                local t = targets[((i - 1) % #targets) + 1]
-
-                if t.hrp and t.hrp.Parent and t.hum and t.hum.Health > 0 then
-
-                    twinFangsHoldBack(t.hrp, step)
-
-                else
-
-                    waitMs(step * 1000)
-
-                end
-
-            end
-
-            -- let the animation finish completely before the void teleport
-
-            if track then
-
-                local tw = os.clock()
-
-                while track.IsPlaying and os.clock() - tw < 1.5 do
-
-                    RunService.Heartbeat:Wait()
-
-                end
-
-            end
-
-            if not twinFangsVoidActive then return end
-
-            root = getRoot()
-
-            if not root then return end
-
-            -- everyone still alive in the attack goes to the lip of the void;
-
-            -- they get released and fall through the kill plane themselves
-
-            local finalTargets = twinFangsCollectTargets(root.Position)
-
-            if #finalTargets == 0 then return end
-
-            local holdTime = twinFangsVoidHoldTime()
-
-            -- keep the victims falling a little longer than we stay, so they
-
-            -- clear the kill plane instead of snapping back the moment we leave
-
-            twinFangsSendToVoid(finalTargets, holdTime + 1.5)
-
-            twinFangsVoidDive(root.CFrame, holdTime)
-
-            waitMs((holdTime + 0.8) * 1000)
-
-        end)
-
-        if not ok then warn("[Chillhub][TwinFangs] "..tostring(err)) end
-
-        _G.ChillTwinFangsRunning = false
-
-    end)
-
-end
-
-------------------------------------------------------------
-
 -- LOCAL COSMETICS (Korblox / Headless) — script scope so the
 
 -- Visuals tab can use them and they survive respawns
@@ -934,6 +437,8 @@ local VisualsTab   = Window:AddTab("Visuals",         "eye")
 
 local CombatTab    = Window:AddTab("Combat",          "swords")
 
+local DashesTab    = Window:AddTab("Dashes",          "move-horizontal")
+
 local MacrosTab    = Window:AddTab("Macros",          "keyboard")
 
 local FlingTab     = Window:AddTab("Fling",           "tornado")
@@ -1013,10 +518,6 @@ do
     addKeybind("V1 Tech (run)",                  "Tech_V1_Key",       "G")
 
     addKeybind("Dripzdash (run)",                "Tech_Dripzdash_Key","H")
-
-    addKeybind("Tornado Tech (run)",             "Tech_Tornado_Key",  "J")
-
-    addKeybind("MeowTech (run)",                 "Tech_Meow_Key",     "K")
 
     local RejoinBox = addGroup(HomeTab, "Right", "Rejoin", "refresh-cw")
 
@@ -2202,11 +1703,11 @@ SafeBox:AddToggle("Combat_Safezone_Walls",       { Text="Edge Walls",        Def
 
     DashBox:AddToggle("Dash_Enabled",  { Text="Faster Dashes", Default=false })
 
-    DashBox:AddInput("Dash_SideBoost", { Text="Side Boost (studs/s)",  Default="40",  Numeric=true, Finished=false, Placeholder="0-300" })
+    DashBox:AddInput("Dash_SideBoost", { Text="Side Boost (studs/s)",  Default="40",  Numeric=true, Finished=false, Placeholder="0-5000" })
 
-    DashBox:AddInput("Dash_FrontBoost",{ Text="Front Boost (studs/s)", Default="25",  Numeric=true, Finished=false, Placeholder="0-300" })
+    DashBox:AddInput("Dash_FrontBoost",{ Text="Front Boost (studs/s)", Default="25",  Numeric=true, Finished=false, Placeholder="0-5000" })
 
-    DashBox:AddInput("Dash_BackBoost", { Text="Back Boost (studs/s)",  Default="25",  Numeric=true, Finished=false, Placeholder="0-300" })
+    DashBox:AddInput("Dash_BackBoost", { Text="Back Boost (studs/s)",  Default="25",  Numeric=true, Finished=false, Placeholder="0-5000" })
 
     DashBox:AddInput("Dash_Duration",  { Text="Boost Duration (ms)",   Default="250", Numeric=true, Finished=false, Placeholder="50-2000" })
 
@@ -2295,20 +1796,6 @@ SafeBox:AddToggle("Combat_Safezone_Walls",       { Text="Edge Walls",        Def
         root.CFrame=root.CFrame+dir*(dashing.speed*dt)
 
     end)
-
-    -- Twin Fangs Void Kill (in Combat tab for easy toggling)
-
-    local TFBox = addGroup(CombatTab,"Left","Twin Fangs Void Kill","zap")
-
-    TFBox:AddToggle("TwinFangs_VoidEnabled",{ Text="Twin Fangs: Void Kill", Default=false, Callback=function(v)
-
-        twinFangsVoidActive=v
-
-    end })
-
-    TFBox:AddInput("TwinFangs_Hold", { Text="Void Hold (s)", Default="2", Numeric=true, Finished=false, Placeholder="0.5-5" })
-
-    TFBox:AddLabel({ Text="When on: every slash sticks you to the target's back, and once the animation finishes everyone in the attack is dropped straight through the death zone — you hover just above it for the Void Hold time and get pulled back out safely.", DoesWrap=true })
 
     -- ----------------------------------------------------------------
 
@@ -2400,7 +1887,7 @@ SafeBox:AddToggle("Combat_Safezone_Walls",       { Text="Edge Walls",        Def
 
     LockBox:AddLabel({ Text="Smooth lock-on targeting the closest player.", DoesWrap=true })
 
-    LockBox:AddInput("LockOn_Range",    { Text="Lock Range (studs)", Default="120", Numeric=true, Finished=false, Placeholder="10-300" })
+    LockBox:AddInput("LockOn_Range",    { Text="Lock Range (studs)", Default="120", Numeric=true, Finished=false, Placeholder="10-5000" })
 
     LockBox:AddInput("LockOn_Smoothing",{ Text="Camera Snap Speed (%)", Default="80", Numeric=true, Finished=false, Placeholder="10-100" })
 
@@ -2759,6 +2246,126 @@ end
 
 ------------------------------------------------------------
 
+-- DASHES TAB
+
+------------------------------------------------------------
+
+do
+    local NoCdBox = addGroup(DashesTab, "Left", "No Dash CD", "zap")
+
+    -- Uses the game's own PSPlus "No Dash Cooldown" flag.
+    -- This is the clean bypass the dash handler checks for BOTH gates:
+    --   front/back: tick()-u95 < forwardDashCooldown  (bypassed by NoDashCooldown / DashReset3rd)
+    --   side:       tick()-u94 < sideDashCooldown     (bypassed by NoDashCooldown / AfterimageDash)
+    -- We grant NoDashCooldown via the PSPlus cache so we don't set AfterimageDash,
+    -- which triggers teleport-dash visuals and can make the local avatar invisible.
+    local noEndlagOn = false
+    local noEndlagMadeFolder = false
+    local psPlusCache = nil
+    local psPlusOn = nil
+
+    local function findPsPlusCache()
+        if psPlusCache and psPlusOn then return true end
+        if typeof(getgc) ~= "function" or type(debug) ~= "table" or type(debug.getupvalue) ~= "function" then
+            return false
+        end
+        local ok, found = pcall(function()
+            for _, o in ipairs(getgc(true)) do
+                if type(o) == "table" then
+                    local ps = rawget(o, "psplus")
+                    if type(ps) == "table" and type(rawget(ps, "on")) == "function" and type(rawget(ps, "get")) == "function" then
+                        local getFn = rawget(ps, "get")
+                        local reader = debug.getupvalue(getFn, 1)
+                        if type(reader) == "function" and type(debug.getinfo) == "function" then
+                            local nups = debug.getinfo(reader).nups or 0
+                            for i = 1, nups do
+                                local a, b = debug.getupvalue(reader, i)
+                                for _, cand in ipairs({ a, b }) do
+                                    if type(cand) == "table" and cand.NoDashCooldown ~= nil then
+                                        psPlusCache = cand
+                                        psPlusOn = rawget(ps, "on")
+                                        return true
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            return false
+        end)
+        return ok and found
+    end
+
+    local function applyNoEndlag()
+        local c = LocalPlayer.Character
+        if not c then return end
+
+        -- Primary: grant the game's native NoDashCooldown flag (no visual side effects).
+        if findPsPlusCache() and psPlusCache then
+            local uid = tostring(LocalPlayer.UserId)
+            pcall(function()
+                psPlusCache["NoDashCooldown"] = {
+                    u = { [uid] = true },
+                    a = true,
+                    b = workspace:GetAttribute("NoDashCooldown"),
+                }
+            end)
+        end
+
+        -- Redundant harmless safeguard for the front/back gate.
+        if not c:FindFirstChild("DashReset3rd") then
+            local f = Instance.new("Folder")
+            f.Name = "DashReset3rd"
+            f.Parent = c
+            noEndlagMadeFolder = true
+        end
+    end
+
+    local function clearNoEndlag()
+        local c = LocalPlayer.Character
+
+        if psPlusCache then
+            pcall(function()
+                -- Restore to "not granted" for this user; keep cache shape benign.
+                psPlusCache["NoDashCooldown"] = false
+            end)
+        end
+
+        if c then
+            if noEndlagMadeFolder then
+                local f = c:FindFirstChild("DashReset3rd")
+                if f then f:Destroy() end
+                noEndlagMadeFolder = false
+            end
+            -- Defensive cleanup for older versions that set AfterimageDash (caused invisibility).
+            if c:GetAttribute("AfterimageDash") == 1 then
+                pcall(function() c:SetAttribute("AfterimageDash", nil) end)
+            end
+        end
+    end
+
+    NoCdBox:AddToggle("Dash_NoEndlag", {
+        Text = "No Dash CD",
+        Default = false,
+        Callback = function(on)
+            noEndlagOn = on
+            if on then applyNoEndlag() else clearNoEndlag() end
+        end,
+    })
+
+    NoCdBox:AddLabel({ Text = "Removes dash cooldown/endlag so you can chain dashes instantly (e.g. side dash -> forward dash).", DoesWrap = true })
+
+    connect(RunService.Heartbeat, function()
+        if not noEndlagOn or unloaded then return end
+        applyNoEndlag()
+    end)
+
+    onCleanup(clearNoEndlag)
+end
+
+------------------------------------------------------------
+
 -- MACROS TAB
 
 ------------------------------------------------------------
@@ -2767,7 +2374,7 @@ do
 
     -- ============================================================
 
-    -- TECHS — V1, Dripzdash, Tornado, MeowTech
+    -- TECHS — V1, Dripzdash
 
     -- No floating GUI, no loadstring. Every setting lives in this menu.
 
@@ -2787,8 +2394,6 @@ do
     local TECH_DEFS = {
         { key="V1",        name="V1",           mode="v1",    accuracy=15,   cancel=0.40, jump=55, lockOn=false, lockPrecision=54, lockDelay=4 },
         { key="Dripzdash", name="Dripzdash",    mode="v2",    accuracy=0.25, cancel=0.40, jump=55, lockOn=false, lockPrecision=54, lockDelay=4 },
-        { key="Tornado",   name="Tornado Tech", mode="flick", accuracy=8,    cancel=0.32, jump=65, f1=120, f2Delay=2, f2=180, f3Delay=2, f3=360, lockOn=true, lockPrecision=98, lockDelay=1 },
-        { key="Meow",      name="MeowTech",     mode="meow",  accuracy=12,   cancel=0.40, jump=55, lockOn=false, lockPrecision=54, lockDelay=4 },
     }
 
     local function techToggle(def, suffix)
@@ -2810,11 +2415,6 @@ do
         TechBox:AddInput(pre.."Accuracy",  { Text="   Accuracy (studs)", Default=tostring(def.accuracy), Numeric=true, Finished=false, Placeholder="0-200" })
         TechBox:AddInput(pre.."Cancel",    { Text="   Cancel Time (s)", Default=tostring(def.cancel), Numeric=true, Finished=false, Placeholder="0.1-2" })
         TechBox:AddInput(pre.."JumpPower", { Text="   Jump Power", Default=tostring(def.jump), Numeric=true, Finished=false, Placeholder="0-200" })
-        if def.mode == "flick" then
-            TechBox:AddInput(pre.."F1", { Text="   Flick 1 Angle", Default=tostring(def.f1), Numeric=true, Finished=false })
-            TechBox:AddInput(pre.."F2", { Text="   Flick 2 Angle", Default=tostring(def.f2), Numeric=true, Finished=false })
-            TechBox:AddInput(pre.."F3", { Text="   Flick 3 Angle", Default=tostring(def.f3), Numeric=true, Finished=false })
-        end
         if def.lockOn then
             TechBox:AddToggle(pre.."LockOn", { Text="   Lock On", Default=true })
             TechBox:AddInput(pre.."LockPrecision", { Text="   Lock Precision (%)", Default=tostring(def.lockPrecision), Numeric=true, Finished=false })
@@ -2828,12 +2428,6 @@ do
         if not c then return end
         local rm = c:FindFirstChild("Communicate")
         if rm then rm:FireServer({ Dash=Enum.KeyCode.W, Key=Enum.KeyCode.Q, Goal="KeyPress" }) end
-    end
-
-    local function techDashKey()
-        VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Q, false, game)
-        task.wait(0.03)
-        VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Q, false, game)
     end
 
     local function techClip()
@@ -2880,10 +2474,6 @@ do
         return target
     end
 
-    local function techApplyFlick(root, angle)
-        if root and root.Parent then root.CFrame = root.CFrame * CFrame.Angles(0, math.rad(angle), 0) end
-    end
-
     local function techLockOn(root, torso, precision)
         if not root or not root.Parent or not torso or not torso.Parent then return end
         local look = CFrame.lookAt(root.Position, Vector3.new(torso.Position.X, root.Position.Y, torso.Position.Z))
@@ -2925,24 +2515,6 @@ do
         local torso = techGetTorso(accuracy)
         if not torso then techBusy = false; techClip(); return end
 
-        if def.mode == "meow" then
-            local model = torso:FindFirstAncestorOfClass("Model")
-            local anchor = (model and model:FindFirstChild("HumanoidRootPart")) or torso
-            techNoclip = true
-            humanoid.AutoRotate = false
-            techDashKey()
-            local st = tick()
-            techWatch(function()
-                return unloaded or not anchor.Parent or not root.Parent or (tick()-st >= 0.5)
-            end, function()
-                techBusy = false
-                techNoclip = false
-                if root.Parent then root.CFrame = CFrame.new(root.Position) end
-                techClip()
-            end)
-            return
-        end
-
         if autoJump then
             root.AssemblyLinearVelocity = Vector3.new(root.AssemblyLinearVelocity.X, jumpPow, root.AssemblyLinearVelocity.Z)
         end
@@ -2977,17 +2549,7 @@ do
             return
         end
 
-        -- v1 and flick share spiral steering toward the torso
-        if def.mode == "flick" then
-            techApplyFlick(root, techNum(def,"F1",def.f1 or 0))
-            task.delay(0.04, function()
-                if not unloaded and root.Parent then techApplyFlick(root, techNum(def,"F2",def.f2 or 0)) end
-            end)
-            task.delay(0.08, function()
-                if not unloaded and root.Parent then techApplyFlick(root, techNum(def,"F3",def.f3 or 0)) end
-            end)
-        end
-
+        -- V1/Dripzdash spiral steering toward the torso
         local useLock = def.lockOn and techToggle(def,"LockOn")
         local lockPrecision = techNum(def,"LockPrecision",def.lockPrecision or 54)
 
@@ -3362,7 +2924,7 @@ do
 
     local MoveLockBox = addGroup(MacrosTab, "Right", "Move Lock-On", "crosshair")
 
-    MoveLockBox:AddInput("MoveLock_Range",  { Text="Lock Range (st)", Default="120", Numeric=true, Finished=false, Placeholder="10-300" })
+    MoveLockBox:AddInput("MoveLock_Range",  { Text="Lock Range (st)", Default="120", Numeric=true, Finished=false, Placeholder="10-5000" })
 
     MoveLockBox:AddInput("MoveLock_Smooth", { Text="Camera Smoothing (%)", Default="60", Numeric=true, Finished=false, Placeholder="1-100" })
 
@@ -3424,7 +2986,6 @@ do
 
         -- MARTIAL ARTIST
 
-        { id="MoveLock_TwinFangs",       label="[Martial] Twin Fangs",            anims={"rbxassetid://18896229321"}, special="twinfangs" },
 
         { id="MoveLock_VanishingKick",   label="[Martial] Vanishing Kick",        anims={"rbxassetid://17838006839"} },
 
@@ -3715,12 +3276,6 @@ do
             local moveEntry=ANIM_TO_MOVE[track.Animation.AnimationId]
 
             if not moveEntry then return end
-
-            if moveEntry.special=="twinfangs" then
-
-                task.spawn(runTwinFangsVoidKill, track)
-
-            end
 
             if Toggles.MoveLock_Enabled and Toggles.MoveLock_Enabled.Value
 
@@ -4078,7 +3633,7 @@ do
 
     SpeedBox:AddToggle("Universal_Speed_Enabled",{ Text="Speed Hack", Default=false })
 
-    SpeedBox:AddInput("Universal_Speed_Value",  { Text="Walk Speed", Default="16", Numeric=true, Finished=false, Placeholder="16-200" })
+    SpeedBox:AddInput("Universal_Speed_Value",  { Text="Walk Speed", Default="16", Numeric=true, Finished=false, Placeholder="16-5000" })
 
     connect(RunService.Heartbeat,function()
 
@@ -4092,7 +3647,7 @@ do
 
     JumpBox:AddToggle("Universal_Jump_Enabled",{ Text="Jump Power Hack", Default=false })
 
-    JumpBox:AddInput("Universal_Jump_Value",  { Text="Jump Power", Default="50", Numeric=true, Finished=false, Placeholder="50-300" })
+    JumpBox:AddInput("Universal_Jump_Value",  { Text="Jump Power", Default="50", Numeric=true, Finished=false, Placeholder="0-5000" })
 
     connect(RunService.Heartbeat,function()
 
@@ -4100,7 +3655,16 @@ do
 
         local h=getHumanoid(); if not h then return end
 
-        if not h.UseJumpPower then h.UseJumpPower=true end; h.JumpPower=tonumber(Options.Universal_Jump_Value.Value) or 50
+        -- JumpPower is engine-capped at 1000. Above that, switch to JumpHeight,
+        -- which accepts 5000+ and gives the same manual-jump behavior.
+        local v=tonumber(Options.Universal_Jump_Value.Value) or 50
+        if v>1000 then
+            if h.UseJumpPower then h.UseJumpPower=false end
+            h.JumpHeight=v
+        else
+            if not h.UseJumpPower then h.UseJumpPower=true end
+            h.JumpPower=v
+        end
 
     end)
 
@@ -4126,46 +3690,243 @@ do
 
     end)
 
-    -- V3 Update 9: Invisibility (local visual only)
-   local InvisBox=addGroup(PlayerTab,"Right","Invisibility","eye-off")
-   local invisEnabled=false; local invisSaved={}; local invisHumanoid=nil; local invisDisplayType=nil
-   local function invisApply()
-       local char=LocalPlayer.Character; if not char then return end
-       local hum=char:FindFirstChildOfClass("Humanoid")
-       if hum then
-           if invisHumanoid~=hum then invisHumanoid=hum; invisDisplayType=hum.DisplayDistanceType end
-           pcall(function() hum.DisplayDistanceType=Enum.HumanoidDisplayDistanceType.None end)
-       end
-       for _,obj in ipairs(char:GetDescendants()) do
-           if obj:IsA("BasePart") or obj:IsA("Decal") or obj:IsA("Texture") then
-               if invisSaved[obj]==nil then invisSaved[obj]=obj.Transparency end
-               pcall(function() obj.Transparency=1 end)
-           elseif obj:IsA("Highlight") then
-               if invisSaved[obj]==nil then invisSaved[obj]=obj.Enabled end
-               pcall(function() obj.Enabled=false end)
-           end
-       end
+   local InvisBox = addGroup(PlayerTab,"Right","Invisibility","eye-off")
+
+   -- TRUE INVISIBILITY - animation displacement exploit (ported from Project Eternal)
+   -- Freezes "Nuclear Hit" at the frame that throws the visual body thousands of
+   -- studs away from the root. The hitbox stays put, so you can still attack while
+   -- opponents see nothing where you are standing. Local body parts are held at
+   -- 0.5 transparency so you can still see yourself while it is active.
+   -- IMPORTANT: the animation must be preloaded or the frozen track has Length 0
+   -- and does nothing (this is why it can look broken on first run).
+   -- Live-tested: one frozen track gives ~3,769 studs; 8 tracks / 2e9 weight add nothing.
+   local TRUE_INVIS_ANIM_ID = "rbxassetid://71181015443030"
+   local TRUE_INVIS_FRAME   = 13.45
+   local trueInvisOn        = false
+   local trueInvisAnim      = nil
+   local trueInvisTrack     = nil
+   local trueInvisChar      = nil
+   local trueInvisSavedCF   = nil
+   local trueInvisCamSubject= nil
+   local trueInvisLtmConns  = {}
+   local trueInvisHealthConn= nil
+   local trueInvisDescConn  = nil
+   local trueInvisWatchConn = nil
+   local trueInvisRenderConn= nil
+   local trueInvisMarker    = nil
+   local trueInvisHL        = nil
+
+   local function trueInvisApplyPart(d)
+      if trueInvisOn and d:IsA("BasePart") and d.Name ~= "HumanoidRootPart"
+         and d.Name ~= "ChillInvisMarker" and d.Transparency ~= 1
+          and not d.Name:lower():find("hitbox") then
+         pcall(function() d.LocalTransparencyModifier = 0.5 end)
+         local conn = d:GetPropertyChangedSignal("LocalTransparencyModifier"):Connect(function()
+            if trueInvisOn and d.Parent and d.LocalTransparencyModifier ~= 0.5 then
+               d.LocalTransparencyModifier = 0.5
+            end
+         end)
+         trueInvisLtmConns[#trueInvisLtmConns+1] = conn
+      end
    end
-   local function invisRestore()
-       for obj,value in pairs(invisSaved) do if obj and obj.Parent then pcall(function() if obj:IsA("Highlight") then obj.Enabled=value else obj.Transparency=value end end) end end
-       table.clear(invisSaved)
-       if invisHumanoid and invisHumanoid.Parent then pcall(function() invisHumanoid.DisplayDistanceType=invisDisplayType or Enum.HumanoidDisplayDistanceType.Viewer end) end
-       invisHumanoid=nil; invisDisplayType=nil
+
+   -- Local-only marker for your real hitbox. The game's own Highlight follows the
+   -- displaced body and its outline is transparent locally, so nothing marks your
+   -- actual position. Client-created instances do not replicate to other players.
+   local function trueInvisEnsureMarker(c)
+      if not trueInvisMarker or trueInvisMarker.Parent == nil then
+         local m = Instance.new("Part")
+         m.Name = "ChillInvisMarker"
+         m.Size = Vector3.new(2.2, 2.2, 1.2)
+         m.Transparency = 0.72
+         m.Color = Color3.fromRGB(90, 240, 255)
+         m.Material = Enum.Material.Neon
+         m.CanCollide = false
+         m.CastShadow = false
+         -- Keep it out of the character so game animation/dash code cannot
+         -- move it. Workspace parenting still stays local-only to this client.
+         m.Parent = workspace
+         -- Ignore stale transparency hooks from older loaded instances so the
+         -- local marker stays solid even if the script was re-executed.
+         if typeof(getconnections) == "function" then
+            for _,conn in ipairs(getconnections(m:GetPropertyChangedSignal("LocalTransparencyModifier"))) do
+               pcall(function() conn:Disconnect() end)
+            end
+         end
+         m.LocalTransparencyModifier = 0
+         trueInvisMarker = m
+      end
+      if not trueInvisHL or trueInvisHL.Parent == nil then
+         local hl = Instance.new("Highlight")
+         hl.Name = "ChillInvisMarkerHL"
+         hl.Adornee = trueInvisMarker
+         hl.FillTransparency = 1
+         hl.OutlineTransparency = 0
+         hl.OutlineColor = Color3.fromRGB(255, 255, 255)
+         hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+         hl.Parent = workspace
+         trueInvisHL = hl
+      end
    end
-   local function setInvisible(on)
-       invisEnabled=on
-       if on then
-           invisApply()
-       else
-           invisRestore()
-       end
+
+   -- Dashes and other moves make the game stop every animation track, including
+   -- the frozen one. Re-assert the track, camera lock and marker continuously.
+   local function trueInvisWatch()
+      if not trueInvisOn then return end
+      local c = trueInvisChar
+      if not c or LocalPlayer.Character ~= c then return end
+      local hum = c:FindFirstChildOfClass("Humanoid")
+      local root = c:FindFirstChild("HumanoidRootPart")
+      if not hum or not root then return end
+
+      if c:GetAttribute("NoHeadLerp") ~= true then
+         pcall(function() c:SetAttribute("NoHeadLerp", true) end)
+      end
+
+      local tr = trueInvisTrack
+      if tr then
+         if not tr.IsPlaying then
+            pcall(function()
+               tr:Play()
+               tr:AdjustSpeed(0)
+               tr.TimePosition = TRUE_INVIS_FRAME
+            end)
+         else
+            if tr.Speed ~= 0 then pcall(function() tr:AdjustSpeed(0) end) end
+            if math.abs(tr.TimePosition - TRUE_INVIS_FRAME) > 0.01 then
+               pcall(function() tr.TimePosition = TRUE_INVIS_FRAME end)
+            end
+         end
+      end
+
+      trueInvisEnsureMarker(c)
+      if trueInvisMarker and trueInvisMarker.Parent then
+         pcall(function()
+            trueInvisMarker.CFrame = root.CFrame
+            if trueInvisMarker.LocalTransparencyModifier ~= 0 then
+               trueInvisMarker.LocalTransparencyModifier = 0
+            end
+         end)
+         if trueInvisHL and trueInvisHL.Parent and trueInvisHL.Adornee ~= trueInvisMarker then
+            trueInvisHL.Adornee = trueInvisMarker
+         end
+      end
    end
-   InvisBox:AddToggle("V3_Invisible",{Text="Invisible (local only)",Default=false,Callback=setInvisible})
-   InvisBox:AddLabel({Text="Local only — other players may still see your character.",DoesWrap=true})
-   connect(LocalPlayer.CharacterAdded,function() table.clear(invisSaved); invisHumanoid=nil; invisDisplayType=nil; task.wait(.6); if invisEnabled then invisApply() end end)
-   local invisTimer=0
-   connect(RunService.Heartbeat,function(dt) if not invisEnabled then return end; invisTimer+=dt; if invisTimer>=.5 then invisTimer=0; invisApply() end end)
-   onCleanup(invisRestore)
+
+   local function trueInvisStop()
+      trueInvisOn = false
+      if trueInvisWatchConn then pcall(function() trueInvisWatchConn:Disconnect() end); trueInvisWatchConn=nil end
+      if trueInvisRenderConn then pcall(function() trueInvisRenderConn:Disconnect() end); trueInvisRenderConn=nil end
+      if trueInvisMarker then pcall(function() trueInvisMarker:Destroy() end); trueInvisMarker=nil end
+      if trueInvisHL then pcall(function() trueInvisHL:Destroy() end); trueInvisHL=nil end
+      if trueInvisHealthConn then pcall(function() trueInvisHealthConn:Disconnect() end); trueInvisHealthConn=nil end
+      if trueInvisDescConn then pcall(function() trueInvisDescConn:Disconnect() end); trueInvisDescConn=nil end
+      for _,conn in ipairs(trueInvisLtmConns) do pcall(function() conn:Disconnect() end) end
+      table.clear(trueInvisLtmConns)
+      if trueInvisTrack then
+         pcall(function()
+            if trueInvisTrack.IsPlaying then trueInvisTrack:Stop() end
+            trueInvisTrack:Destroy()
+         end)
+         trueInvisTrack=nil
+      end
+      if trueInvisAnim then pcall(function() trueInvisAnim:Destroy() end); trueInvisAnim=nil end
+
+      local c = trueInvisChar or LocalPlayer.Character
+      if c then
+         if trueInvisSavedCF and LocalPlayer.Character == c then
+            local root = c:FindFirstChild("HumanoidRootPart")
+            if root then pcall(function() root.CFrame = trueInvisSavedCF end) end
+         end
+         for _,d in ipairs(c:GetDescendants()) do
+            if d:IsA("BasePart") and d.Name ~= "HumanoidRootPart" then
+               pcall(function() d.LocalTransparencyModifier = 0 end)
+            end
+         end
+         pcall(function() c:SetAttribute("NoHeadLerp", false) end)
+      end
+      if trueInvisCamSubject then
+         pcall(function() workspace.CurrentCamera.CameraSubject = trueInvisCamSubject end)
+      end
+      trueInvisChar = nil
+      trueInvisSavedCF = nil
+      trueInvisCamSubject = nil
+   end
+
+   local function trueInvisStart()
+      if trueInvisOn then return end
+      local c = LocalPlayer.Character
+      local hum = c and c:FindFirstChildOfClass("Humanoid")
+      local root = c and c:FindFirstChild("HumanoidRootPart")
+      local animator = hum and hum:FindFirstChildOfClass("Animator")
+      if not animator or not root then return end
+
+      -- trueInvisSavedCF stays nil; restoring it after a dash would teleport you back.
+      trueInvisCamSubject = workspace.CurrentCamera and workspace.CurrentCamera.CameraSubject or nil
+
+      -- Critical: this game lerps the camera toward the animation-displaced head.
+      -- Lock it BEFORE the animation starts or the screen swings thousands of studs
+      -- away from the hitbox. PE uses the same attribute for its desync camera.
+      pcall(function() c:SetAttribute("NoHeadLerp", true) end)
+
+      local anim = Instance.new("Animation")
+      anim.AnimationId = TRUE_INVIS_ANIM_ID
+      pcall(function() game:GetService("ContentProvider"):PreloadAsync({anim}) end)
+      trueInvisAnim = anim
+
+      local ok,tr = pcall(function() return animator:LoadAnimation(anim) end)
+      if not ok or not tr then trueInvisStop(); return end
+      tr.Priority = Enum.AnimationPriority.Action4
+      tr:Play()
+      tr:AdjustSpeed(0)
+      tr.TimePosition = TRUE_INVIS_FRAME
+      trueInvisTrack = tr
+      trueInvisChar = c
+      trueInvisOn = true
+      trueInvisEnsureMarker(c)
+      trueInvisWatchConn = connect(RunService.Heartbeat, trueInvisWatch)
+      -- Render-step reassert closes the one-frame gap where a dash can clear
+      -- NoHeadLerp before Heartbeat runs, which used to swing the camera away.
+      trueInvisRenderConn = connect(RunService.RenderStepped, function()
+         if not trueInvisOn then return end
+         local cc = trueInvisChar
+         if not cc or LocalPlayer.Character ~= cc then return end
+         if cc:GetAttribute("NoHeadLerp") ~= true then
+            pcall(function() cc:SetAttribute("NoHeadLerp", true) end)
+         end
+         local rr = cc:FindFirstChild("HumanoidRootPart")
+         if rr and trueInvisMarker and trueInvisMarker.Parent then
+            pcall(function()
+               trueInvisMarker.CFrame = rr.CFrame
+               if trueInvisMarker.LocalTransparencyModifier ~= 0 then
+                  trueInvisMarker.LocalTransparencyModifier = 0
+               end
+            end)
+         end
+      end)
+
+      for _,d in ipairs(c:GetDescendants()) do trueInvisApplyPart(d) end
+      trueInvisDescConn = connect(c.DescendantAdded, trueInvisApplyPart)
+      trueInvisHealthConn = connect(hum.HealthChanged, function(health)
+         if health <= 0 then trueInvisStop() end
+      end)
+   end
+
+   InvisBox:AddToggle("TrueInvisible_Enabled", {
+      Text="True Invisibility (animation)",
+      Default=false,
+      Callback=function(v) if v then task.spawn(trueInvisStart) else trueInvisStop() end end,
+   })
+   InvisBox:AddLabel({ Text="Throws your visual body far from your hitbox - opponents see nothing where you stand, but you can still attack. Holds your own body at 0.5 transparency. Auto-disables on death. Turn off before using other animations.", DoesWrap=true })
+
+   connect(LocalPlayer.CharacterAdded, function()
+      if Toggles.TrueInvisible_Enabled and Toggles.TrueInvisible_Enabled.Value then
+         trueInvisStop()
+         task.wait(0.8)
+         trueInvisStart()
+      end
+   end)
+   onCleanup(trueInvisStop)
 
    local FlyBox = addGroup(PlayerTab,"Right","Flying","plane")
 
@@ -4201,7 +3962,7 @@ do
 
     FlyBox:AddToggle("Universal_Flying_Enabled",{ Text="Fly (keys set in Home)", Default=false, Callback=function(v) if v then startFlying() else stopFlying() end end })
 
-    FlyBox:AddInput("Universal_Fly_Speed",     { Text="Fly Speed", Default="50", Numeric=true, Finished=false, Placeholder="10-300" })
+    FlyBox:AddInput("Universal_Fly_Speed",     { Text="Fly Speed", Default="50", Numeric=true, Finished=false, Placeholder="10-5000" })
 
     connect(LocalPlayer.CharacterAdded,function() if Toggles.Universal_Flying_Enabled.Value then task.wait(1); startFlying() end end)
 
@@ -5216,15 +4977,13 @@ do
 
             "QoL_NoEffects","QoL_AlwaysDay","QoL_NoFog",
 
-            "Dash_Enabled","Dash_Tracker","Combat_Safezone_Enabled",
+            "Dash_Enabled","Dash_NoEndlag","Dash_Tracker","Combat_Safezone_Enabled",
 
-            "FlingAura_Enabled","LethalDash_Enabled","TouchFling_Enabled","V3_AntiHit","V3_Invisible","V3_SniperEnabled",
-
-            "TwinFangs_VoidEnabled",
+            "FlingAura_Enabled","LethalDash_Enabled","TouchFling_Enabled","V3_AntiHit","TrueInvisible_Enabled","V3_SniperEnabled",
 
             "InstantTwisted_Enabled",
 
-            "Tech_V1_Enabled","Tech_Dripzdash_Enabled","Tech_Tornado_Enabled","Tech_Meow_Enabled",
+            "Tech_V1_Enabled","Tech_Dripzdash_Enabled",
 
             "Macro_Backdash1_Enabled","Macro_Backdash2_Enabled","Macro_Backdash3_Enabled","Macro_Backdash4_Enabled",
 
