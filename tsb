@@ -5,9 +5,9 @@
 
 ------------------------------------------------------------
 
-local UPDATE_VERSION = "11"
+local UPDATE_VERSION = "9"
 
-local UPDATE_NOTES   = "Added server side invis BETA, removed some bloated techs that no one uses lol, NO DASH CD OP, input values for stuff like speed,fly,jump increased for qol, "
+local UPDATE_NOTES   = "V3 Update 9 features ported — Chillui UI"
 
 ------------------------------------------------------------
 
@@ -410,6 +410,1594 @@ connect(LocalPlayer.CharacterAdded, function(char)
 
 end)
 
+------------------------------------------------------------
+-- BYTESENSE (clean port) — runtime helpers + feature logic
+-- Ported from ByteSense TSB, debloated, Chillui-native.
+------------------------------------------------------------
+local TweenService = game:GetService("TweenService")
+
+local BS = {}
+BS.toggleIds = {}
+BS.techBusy = {}
+BS.state = { target = nil, camOn = false, camTarget = nil }
+BS.lastTilt = 0
+
+-- ------------------------------------------------------------
+-- option accessors (Chillui stores sliders/inputs in Options,
+-- toggles in Toggles, keypickers in Options[id].Key)
+-- ------------------------------------------------------------
+local function bsOn(id)
+    local t = Toggles[id]
+    return t ~= nil and t.Value == true
+end
+
+local function bsNum(id, def)
+    local o = Options[id]
+    if not o then return def end
+    return tonumber(o.Value) or def
+end
+
+local function bsStr(id, def)
+    local o = Options[id]
+    if not o then return def end
+    local v = o.Value
+    if v == nil then return def end
+    return tostring(v)
+end
+
+local function bsColor(id, def)
+    local o = Options[id]
+    if o and typeof(o.Value) == "Color3" then return o.Value end
+    return def
+end
+
+local function bsBind(id)
+    local o = Options[id]
+    if not o then return nil end
+    local v = tostring(o.Key or "None")
+    if v == "None" or v == "" then return nil end
+    return v
+end
+
+local function bsNotify(text, dur)
+    pcall(function() Library:Notify(text, dur or 2) end)
+end
+
+-- ------------------------------------------------------------
+-- character / target primitives
+-- ------------------------------------------------------------
+function BS:root()
+    local c = LocalPlayer.Character
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+function BS:hum()
+    local c = LocalPlayer.Character
+    return c and c:FindFirstChildOfClass("Humanoid")
+end
+
+function BS:parts(plr)
+    local c = plr and plr.Character
+    if not c then return nil end
+    local hum = c:FindFirstChildOfClass("Humanoid")
+    local root = c:FindFirstChild("HumanoidRootPart")
+    local torso = c:FindFirstChild("UpperTorso") or c:FindFirstChild("Torso") or c:FindFirstChild("Head")
+    if hum and hum.Health > 0 and root then return root, torso, hum end
+    return nil
+end
+
+function BS:partsModel(model)
+    if not model then return nil end
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    local root = model:FindFirstChild("HumanoidRootPart")
+    local torso = model:FindFirstChild("UpperTorso") or model:FindFirstChild("Torso") or model:FindFirstChild("Head")
+    if hum and hum.Health > 0 and root then return root, torso, hum end
+    return nil
+end
+
+function BS:pickTarget(maxDist, mode)
+    local myRoot = self:root()
+    if not myRoot then return nil end
+    local best, bestScore = nil, math.huge
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            local root, torso, hum = self:parts(plr)
+            if root then
+                local d = (root.Position - myRoot.Position).Magnitude
+                if d <= (maxDist or 60) then
+                    local score = d
+                    if mode == "Lowest Health" then score = hum.Health + d * 0.01
+                    elseif mode == "Highest Health" then score = -hum.Health + d * 0.01 end
+                    if score < bestScore then
+                        bestScore = score
+                        best = { plr = plr, root = root, torso = torso, hum = hum, dist = d }
+                    end
+                end
+            end
+        end
+    end
+    if not best then
+        local live = Workspace:FindFirstChild("Live")
+        if live then
+            for _, model in ipairs(live:GetChildren()) do
+                if model:IsA("Model") and (model.Name:lower():find("dummy") or model.Name == "Weakest Dummy") then
+                    local root, torso, hum = self:partsModel(model)
+                    if root then
+                        local d = (root.Position - myRoot.Position).Magnitude
+                        if d <= (maxDist or 60) and d < bestScore then
+                            bestScore = d
+                            best = { plr = nil, model = model, root = root, torso = torso, hum = hum, dist = d }
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+function BS:resolveTarget(maxDist)
+    local locked = BS.state.target
+    if locked and locked.Parent then
+        local root, torso, hum = self:parts(locked)
+        if root then return locked, root, torso, hum end
+        if bsOn("BS_Target_UnlockDeath") then BS.state.target = nil end
+    end
+    local mode = bsStr("BS_Target_Pick", "Closest")
+    local t = self:pickTarget(maxDist or bsNum("BS_Target_Range", 60), mode)
+    if t then return t.plr, t.root, t.torso, t.hum, t.model end
+    return nil
+end
+
+-- ------------------------------------------------------------
+-- motion primitives
+-- ------------------------------------------------------------
+function BS:dash()
+    local c = LocalPlayer.Character
+    local comm = c and c:FindFirstChild("Communicate")
+    if not comm then return end
+    task.spawn(function()
+        pcall(function()
+            comm:FireServer({ Dash = Enum.KeyCode.W, Key = Enum.KeyCode.Q, Goal = "KeyPress" })
+        end)
+    end)
+end
+
+function BS:jump(hold)
+    local c = LocalPlayer.Character
+    local comm = c and c:FindFirstChild("Communicate")
+    local hum = c and c:FindFirstChildOfClass("Humanoid")
+    if hum then pcall(function() hum.Jump = true end) end
+    if comm then
+        task.spawn(function()
+            pcall(function() comm:FireServer({ Goal = "KeyPress", Key = Enum.KeyCode.Space }) end)
+            task.wait(hold or 0.08)
+            pcall(function() comm:FireServer({ Goal = "KeyRelease", Key = Enum.KeyCode.Space }) end)
+        end)
+    end
+end
+
+function BS:face(root, pos, alpha)
+    if not root or not pos then return end
+    local flat = Vector3.new(pos.X - root.Position.X, 0, pos.Z - root.Position.Z)
+    if flat.Magnitude < 0.1 then return end
+    local yaw = math.atan2(-flat.X, -flat.Z)
+    root.CFrame = root.CFrame:Lerp(CFrame.new(root.Position) * CFrame.Angles(0, yaw, 0), math.clamp(alpha or 1, 0, 1))
+end
+
+function BS:camera(pos, alpha)
+    if not pos then return end
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+    local my = cam.CFrame.Position
+    local flat = Vector3.new(pos.X - my.X, 0, pos.Z - my.Z)
+    if flat.Magnitude < 0.1 then return end
+    local look = CFrame.lookAt(my, my + flat.Unit)
+    cam.CFrame = cam.CFrame:Lerp(look, math.clamp(alpha or 0.15, 0.01, 1))
+end
+
+-- rotate the game's dash velocity toward a point (ILT "dash follows turn")
+function BS:bend(root, pos, alpha)
+    if not root or not pos then return false end
+    local flat = Vector3.new(pos.X - root.Position.X, 0, pos.Z - root.Position.Z)
+    if flat.Magnitude < 0.5 then return false end
+    local want = flat.Unit
+    local a = math.clamp(alpha or 1, 0, 1)
+    local bent = false
+    for _, child in ipairs(root:GetChildren()) do
+        if child:IsA("BodyVelocity") then
+            local v = child.Velocity
+            local h = Vector3.new(v.X, 0, v.Z)
+            if h.Magnitude > 5 then
+                local nv = h.Unit:Lerp(want, a)
+                if nv.Magnitude > 0.001 then
+                    child.Velocity = nv.Unit * h.Magnitude + Vector3.new(0, v.Y, 0)
+                    bent = true
+                end
+            end
+        elseif child:IsA("LinearVelocity") and child.Enabled then
+            if child.VelocityConstraintMode == Enum.VelocityConstraintMode.Vector then
+                local v = child.VectorVelocity
+                local h = Vector3.new(v.X, 0, v.Z)
+                if h.Magnitude > 5 then
+                    local nv = h.Unit:Lerp(want, a)
+                    if nv.Magnitude > 0.001 then
+                        child.VectorVelocity = nv.Unit * h.Magnitude + Vector3.new(0, v.Y, 0)
+                        bent = true
+                    end
+                end
+            end
+        end
+    end
+    return bent
+end
+
+-- arc the character around a center point over `duration`
+function BS:orbit(center, duration, radius, side, height, faceCenter)
+    local sign = (side == "Left") and 1 or -1
+    local r = self:root()
+    if not r then return end
+    local start = math.atan2(r.Position.X - center.X, r.Position.Z - center.Z)
+    local t0 = os.clock()
+    while os.clock() - t0 < duration do
+        r = self:root()
+        if not r then break end
+        local p = math.clamp((os.clock() - t0) / duration, 0, 1)
+        local a = start + sign * (math.pi * 2) * p
+        local y = (center.Y or r.Position.Y) + (height or 0)
+        local target = Vector3.new(center.X + math.sin(a) * radius, y, center.Z + math.cos(a) * radius)
+        if faceCenter == false then
+            r.CFrame = CFrame.new(target)
+        else
+            r.CFrame = CFrame.lookAt(target, Vector3.new(center.X, y, center.Z))
+        end
+        RunService.RenderStepped:Wait()
+    end
+end
+
+-- tween the character to a destination (used by drag / supa / lix)
+function BS:tweenTo(dest, duration, facePos)
+    local r = self:root()
+    if not r then return end
+    local start = r.CFrame
+    local t0 = os.clock()
+    duration = math.max(duration or 0.2, 0.01)
+    while true do
+        local p = math.clamp((os.clock() - t0) / duration, 0, 1)
+        local e = 1 - (1 - p) * (1 - p)
+        local pos = start.Position:Lerp(dest, e)
+        local rot = start.Rotation
+        if facePos then
+            local flat = Vector3.new(facePos.X - pos.X, 0, facePos.Z - pos.Z)
+            if flat.Magnitude > 0.1 then rot = CFrame.lookAt(Vector3.new(0,0,0), flat.Unit).Rotation end
+        end
+        r = self:root()
+        if not r then break end
+        r.CFrame = CFrame.new(pos) * rot
+        if p >= 1 then break end
+        RunService.RenderStepped:Wait()
+    end
+end
+
+function BS:isTilted(char)
+    if not char then return false end
+    local root = char:FindFirstChild("HumanoidRootPart")
+    local torso = char:FindFirstChild("Torso") or char:FindFirstChild("UpperTorso")
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not (root and torso and hum) then return false end
+    if hum.Health <= 0 then return false end
+    local a = math.deg(math.acos(math.clamp(root.CFrame.UpVector:Dot(Vector3.new(0, 1, 0)), -1, 1)))
+    local b = math.deg(math.acos(math.clamp(torso.CFrame.UpVector:Dot(Vector3.new(0, 1, 0)), -1, 1)))
+    local tilted = (a > 6) and (b < a * 0.4)
+    if not tilted then return false end
+    local st = hum:GetState()
+    return hum.PlatformStand or hum.Sit
+        or st == Enum.HumanoidStateType.Physics
+        or st == Enum.HumanoidStateType.Ragdoll
+        or st == Enum.HumanoidStateType.FallingDown
+end
+
+function BS:tiltHeal(force)
+    local now = os.clock()
+    local cd = bsNum("BS_Tilt_Cooldown", 0.35)
+    if not force and (now - (BS.lastTilt or 0) < cd) then return end
+    local char = LocalPlayer.Character
+    if not char then return end
+    BS.lastTilt = now
+    pcall(function() LocalPlayer:SetAttribute("TiltHealNow", now) end)
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local anim = hum and hum:FindFirstChildOfClass("Animator")
+    if hum then hum.Parent = nil end
+    RunService.Heartbeat:Wait()
+    if hum then hum.Parent = char end
+    if anim and anim.Parent ~= hum then pcall(function() anim.Parent = hum end) end
+end
+
+-- ------------------------------------------------------------
+-- TECHS
+-- ------------------------------------------------------------
+function BS:techILT()
+    if BS.techBusy.ILT then return end
+    local plr, root, torso, hum = self:resolveTarget(60)
+    if not torso then bsNotify("ILT: no target", 2); return end
+    BS.techBusy.ILT = true
+    local myRoot, myHum = self:root(), self:hum()
+    if myRoot and myHum then
+        myHum.AutoRotate = false
+        if bsOn("BS_ILT_Turn") then
+            local ang = (bsStr("BS_ILT_TurnDir", "Left") == "Left") and (math.pi / 2) or (-math.pi / 2)
+            myRoot.CFrame = myRoot.CFrame * CFrame.Angles(0, ang, 0)
+        end
+    end
+    local js = bsNum("BS_ILT_JumpStr", 0)
+    if bsOn("BS_ILT_Jump") and myRoot and js > 0 then
+        myRoot.AssemblyLinearVelocity = Vector3.new(myRoot.AssemblyLinearVelocity.X, js, myRoot.AssemblyLinearVelocity.Z)
+        task.wait(0.05)
+    end
+    self:dash()
+    self:jump(0.06)
+    if bsOn("BS_ILT_YFling") then
+        task.spawn(function()
+            local y = bsNum("BS_ILT_YStr", 80)
+            for _ = 1, 3 do
+                local r = self:root()
+                if not r then break end
+                r.AssemblyLinearVelocity = Vector3.new(r.AssemblyLinearVelocity.X, y, r.AssemblyLinearVelocity.Z)
+                RunService.Heartbeat:Wait()
+            end
+        end)
+    end
+    local t0 = os.clock()
+    local weak = bsNum("BS_ILT_Weak", 20) / 100
+    local strong = bsNum("BS_ILT_Strong", 100) / 100
+    while os.clock() - t0 < 0.5 do
+        local r = self:root()
+        local tp = (torso and torso.Parent) and torso.Position or nil
+        if r and tp then
+            local strength = (os.clock() - t0 < 0.2) and weak or strong
+            self:face(r, tp, math.clamp(strength * 0.5, 0, 1))
+            self:bend(r, tp, math.clamp(strength, 0, 1))
+            if bsOn("BS_ILT_Cam") then self:camera(tp, bsNum("BS_ILT_CamStr", 0.15)) end
+        end
+        RunService.RenderStepped:Wait()
+    end
+    local h = self:hum()
+    if h then h.AutoRotate = true end
+    BS.techBusy.ILT = false
+end
+
+function BS:techOreo()
+    if BS.techBusy.Oreo then return end
+    local plr, root, torso, hum = self:resolveTarget(60)
+    if not torso then bsNotify("Oreo: no target", 2); return end
+    BS.techBusy.Oreo = true
+    local myRoot, myHum = self:root(), self:hum()
+    if myRoot and myHum then
+        myHum.AutoRotate = false
+        self:face(myRoot, torso.Position, 1)
+        task.wait(bsNum("BS_Oreo_TurnDelay", 0.5))
+        local angle = math.rad(bsNum("BS_Oreo_TurnAngle", 180))
+        local r = self:root()
+        if r then r.CFrame = r.CFrame * CFrame.Angles(0, angle, 0) end
+        task.wait(bsNum("BS_Oreo_PostDelay", 0.5))
+        if bsOn("BS_Oreo_Dash") then self:dash() end
+        if bsOn("BS_Oreo_Cam") then
+            local t0 = os.clock()
+            while os.clock() - t0 < 0.35 do
+                local rr = self:root()
+                local tp = (torso and torso.Parent) and torso.Position or nil
+                if rr and tp then self:camera(tp, bsNum("BS_Oreo_CamStr", 0.15)) end
+                RunService.RenderStepped:Wait()
+            end
+        end
+        if myHum and not bsOn("BS_Oreo_CharLock") then myHum.AutoRotate = true end
+    end
+    BS.techBusy.Oreo = false
+end
+
+function BS:techTwisted()
+    if BS.techBusy.Twisted then return end
+    local plr, root, torso, hum = self:resolveTarget(60)
+    if not torso then bsNotify("Twisted: no target", 2); return end
+    BS.techBusy.Twisted = true
+    local myRoot, myHum = self:root(), self:hum()
+    if not (myRoot and myHum) then BS.techBusy.Twisted = false; return end
+    myHum.AutoRotate = false
+    local center = torso.Position
+    local dist = bsNum("BS_Twist_Dist", 5)
+    local side = (bsStr("BS_Twist_Dir", "Left") == "Left") and 1 or -1
+    local total = math.rad(bsNum("BS_Twist_Angle", 90))
+    local timeout = math.max(bsNum("BS_Twist_Timeout", 0.7), 0.05)
+    self:dash()
+    local startA = math.atan2(myRoot.Position.X - center.X, myRoot.Position.Z - center.Z)
+    local t0 = os.clock()
+    while os.clock() - t0 < timeout do
+        local r = self:root()
+        if not r then break end
+        local p = math.clamp((os.clock() - t0) / timeout, 0, 1)
+        local a = startA + side * total * p
+        local target = Vector3.new(center.X + math.sin(a) * dist, r.Position.Y, center.Z + math.cos(a) * dist)
+        r.CFrame = CFrame.lookAt(target, Vector3.new(center.X, r.Position.Y, center.Z))
+        if bsOn("BS_Twist_Cam") then self:camera(center, 0.2) end
+        RunService.RenderStepped:Wait()
+    end
+    if myHum and not bsOn("BS_Twist_CharLock") then myHum.AutoRotate = true end
+    BS.techBusy.Twisted = false
+end
+
+function BS:techSupa()
+    if BS.techBusy.Supa then return end
+    BS.techBusy.Supa = true
+    local r0 = self:root()
+    local startPos = r0 and r0.Position
+    local startRot = r0 and r0.CFrame.Rotation
+    task.wait(bsNum("BS_Supa_Delay", 0.285))
+    self:dash()
+    task.wait(0.06)
+    if startPos then
+        local dest = startPos + (startRot.LookVector * -1) * bsNum("BS_Supa_Back", 3)
+        self:tweenTo(dest, bsNum("BS_Supa_Speed", 0.5), nil)
+    end
+    if bsOn("BS_Supa_Cooldown") then task.wait(bsNum("BS_Supa_CDTime", 4.9)) end
+    BS.techBusy.Supa = false
+end
+
+function BS:techSolitude()
+    if BS.techBusy.Solitude then return end
+    local plr, root, torso, hum = self:resolveTarget(60)
+    if not torso then bsNotify("Solitude: no target", 2); return end
+    BS.techBusy.Solitude = true
+    local mode = bsStr("BS_Soli_JumpMode", "Before Dash")
+    if mode == "Before Dash" then
+        self:jump(bsNum("BS_Soli_JumpHold", 0.08))
+        task.wait(bsNum("BS_Soli_JumpDelay", 0.08))
+    end
+    self:dash()
+    if mode == "After Dash" then
+        task.wait(0.05)
+        self:jump(bsNum("BS_Soli_JumpHold", 0.08))
+    end
+    local camMode = bsStr("BS_Soli_CamMode", "Off")
+    if camMode ~= "Off" then
+        local t0 = os.clock()
+        local hold = (camMode == "Hold") and 1.0 or bsNum("BS_Soli_CamHold", 0.3)
+        while os.clock() - t0 < hold do
+            local tp = (torso and torso.Parent) and torso.Position or nil
+            if tp then self:camera(tp, bsNum("BS_Soli_CamStr", 0.25)) end
+            RunService.RenderStepped:Wait()
+        end
+    end
+    BS.techBusy.Solitude = false
+end
+
+function BS:techDrag()
+    if BS.techBusy.Drag then return end
+    local plr, root, torso, hum = self:resolveTarget(60)
+    if not torso then bsNotify("Drag: no target", 2); return end
+    BS.techBusy.Drag = true
+    local myRoot, myHum = self:root(), self:hum()
+    if myRoot and myHum then
+        myHum.AutoRotate = false
+        self:dash()
+        task.wait(0.05)
+        local center = torso.Position
+        local dist = bsNum("BS_Drag_Dist", 5)
+        local flat = Vector3.new(myRoot.Position.X - center.X, 0, myRoot.Position.Z - center.Z)
+        if flat.Magnitude < 0.1 then flat = Vector3.new(0, 0, -1) end
+        local dest = center + flat.Unit * dist
+        self:tweenTo(dest, bsNum("BS_Drag_Dur", 0.2), center)
+        task.wait(bsNum("BS_Drag_Lock", 0.5))
+        if bsOn("BS_Drag_Cam") then
+            local t0 = os.clock()
+            while os.clock() - t0 < 0.25 do
+                local tp = (torso and torso.Parent) and torso.Position or nil
+                if tp then self:camera(tp, bsNum("BS_Drag_CamStr", 0.15)) end
+                RunService.RenderStepped:Wait()
+            end
+        end
+        if myHum and not bsOn("BS_Drag_CharLock") then myHum.AutoRotate = true end
+    end
+    BS.techBusy.Drag = false
+end
+
+function BS:techLix()
+    if BS.techBusy.Lix then return end
+    local plr, root, torso, hum = self:resolveTarget(60)
+    if not torso then bsNotify("Lix: no target", 2); return end
+    BS.techBusy.Lix = true
+    task.wait(bsNum("BS_Lix_Delay", 0.1))
+    if bsOn("BS_Lix_Dash") then self:dash() end
+    task.wait(bsNum("BS_Lix_Dur", 0.1))
+    local myRoot, myHum = self:root(), self:hum()
+    if myRoot and myHum then
+        myHum.AutoRotate = false
+        local center = torso.Position
+        local under = bsNum("BS_Lix_Depth", 3)
+        local side = bsStr("BS_Lix_OutDir", "Right")
+        local off = (side == "Right") and 1 or -1
+        local dest = Vector3.new(center.X + off * 1.5, center.Y - under, center.Z + off * 1.5)
+        self:tweenTo(dest, bsNum("BS_Lix_SnapTime", 0.08), center)
+        task.wait(bsNum("BS_Lix_Hold", 0.2))
+        if bsOn("BS_Lix_Face") then
+            local r = self:root()
+            if r then self:face(r, center, 1) end
+        end
+        if bsOn("BS_Lix_Cam") then
+            local t0 = os.clock()
+            while os.clock() - t0 < 0.2 do
+                self:camera(center, bsNum("BS_Lix_CamStr", 0.15))
+                RunService.RenderStepped:Wait()
+            end
+        end
+        if myHum and not bsOn("BS_Lix_CharLock") then myHum.AutoRotate = true end
+    end
+    BS.techBusy.Lix = false
+end
+
+function BS:techTwinne()
+    if BS.techBusy.Twinne then return end
+    local plr, root, torso, hum = self:resolveTarget(bsNum("BS_Twin_Range", 40))
+    if not torso then bsNotify("Twinne: no target", 2); return end
+    BS.techBusy.Twinne = true
+    if bsOn("BS_Twin_Jump") then self:jump(0.08) end
+    if bsOn("BS_Twin_Dash") then self:dash() end
+    task.wait(0.05)
+    local center = torso.Position
+    local side = bsStr("BS_Twin_Side", "Normal")
+    local radius = bsNum("BS_Twin_Size", 9)
+    local dur = math.max(bsNum("BS_Twin_Dur", 0.5), 0.05)
+    local myHum = self:hum()
+    if myHum then myHum.AutoRotate = false end
+    task.spawn(function()
+        local t0 = os.clock()
+        while os.clock() - t0 < dur do
+            local r = self:root()
+            if not r then break end
+            local p = math.clamp((os.clock() - t0) / dur, 0, 1)
+            local a = p * math.pi * 2
+            if side == "Normal" then a = -a end
+            local y = center.Y + math.sin(p * math.pi) * bsNum("BS_Twin_Arc", 5)
+            local target = Vector3.new(center.X + math.sin(a) * radius, y, center.Z + math.cos(a) * radius)
+            r.CFrame = CFrame.lookAt(target, Vector3.new(center.X, y, center.Z))
+            if bsOn("BS_Twin_Cam") then self:camera(center, bsNum("BS_Twin_CamStr", 0.2)) end
+            RunService.RenderStepped:Wait()
+        end
+    end)
+    task.wait(dur + bsNum("BS_Twin_Hold", 0.2))
+    local h = self:hum()
+    if h then h.AutoRotate = true end
+    BS.techBusy.Twinne = false
+end
+
+function BS:techLoop()
+    if BS.techBusy.Loop then return end
+    local plr, root, torso, hum = self:resolveTarget(bsNum("BS_Loop_Range", 40))
+    if not torso then bsNotify("Loop: no target", 2); return end
+    BS.techBusy.Loop = true
+    if bsOn("BS_Loop_Dash") then self:dash() end
+    task.wait(bsNum("BS_Loop_StartDelay", 0.05))
+    local center = torso.Position
+    local side = bsStr("BS_Loop_Side", "Right")
+    local radius = bsNum("BS_Loop_Size", 8)
+    local dur = math.max(bsNum("BS_Loop_Time", 0.45), 0.05)
+    local myHum = self:hum()
+    if myHum then myHum.AutoRotate = false end
+    self:orbit(center, dur, radius, side, 0, bsOn("BS_Loop_Face"))
+    task.wait(bsNum("BS_Loop_Hold", 0.25))
+    local h = self:hum()
+    if h and not bsOn("BS_Loop_CamLock") then h.AutoRotate = true end
+    BS.techBusy.Loop = false
+end
+
+-- ------------------------------------------------------------
+-- DEFENSE: auto block / black flash
+-- ------------------------------------------------------------
+BS.block = { last = 0 }
+
+function BS:enemyThreat(range)
+    local myRoot = self:root()
+    if not myRoot then return nil, math.huge end
+    local best, bestD = nil, math.huge
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            local root, torso, hum = self:parts(plr)
+            if root then
+                local d = (root.Position - myRoot.Position).Magnitude
+                if d <= range and d < bestD then
+                    bestD = d
+                    best = { plr = plr, root = root, torso = torso, hum = hum, dist = d }
+                end
+            end
+        end
+    end
+    return best, bestD
+end
+
+function BS:autoBlockStep()
+    if not bsOn("BS_AB_On") then return end
+    local now = os.clock()
+    local range = bsNum("BS_AB_Range", 14)
+    local threat, dist = self:enemyThreat(range)
+    if not threat then return end
+    local speed = threat.root.AssemblyLinearVelocity.Magnitude
+    local attacking = speed > bsNum("BS_AB_DashSpeed", 42)
+    if not attacking then
+        local anim = threat.hum and threat.hum:FindFirstChildOfClass("Animator")
+        if anim then
+            pcall(function()
+                for _, tr in ipairs(anim:GetPlayingAnimationTracks()) do
+                    local id = (tr.Animation and tr.Animation.AnimationId) or ""
+                    if id:find("10480793962") or id:find("10503381238") then attacking = true; break end
+                end
+            end)
+        end
+    end
+    if not (attacking or dist <= 6) then return end
+    if now - BS.block.last < 0.30 then return end
+    BS.block.last = now
+    local key = Enum.KeyCode.F
+    keyDown(key)
+    task.delay(math.max(bsNum("BS_AB_Hold", 0.18), 0.05), function() pcall(function() keyUp(key) end) end)
+    if bsOn("BS_AB_Punish") and dist <= bsNum("BS_AB_PunishRange", 8) then
+        task.delay(math.max(bsNum("BS_AB_CatchDelay", 120), 0) / 1000, function()
+            self:dash()
+            task.wait(0.03)
+            pcall(clickMouse)
+        end)
+    end
+end
+
+-- ------------------------------------------------------------
+-- ANTI-SNAP
+-- ------------------------------------------------------------
+BS.anti = { lastYaw = nil, want = nil, untilT = 0 }
+
+function BS:antiSnapStep(dt)
+    if not bsOn("BS_AS_On") then
+        BS.anti.want = nil
+        return
+    end
+    local r = self:root()
+    if not r then return end
+    local look = r.CFrame.LookVector
+    local yaw = math.atan2(look.X, look.Z)
+    local now = os.clock()
+    if BS.anti.lastYaw then
+        local d = (yaw - BS.anti.lastYaw + math.pi) % (math.pi * 2) - math.pi
+        if math.abs(d) > math.rad(50) and now > BS.anti.untilT then
+            BS.anti.want = BS.anti.lastYaw
+            BS.anti.untilT = now + bsNum("BS_AS_Finish", 0.6)
+        end
+    end
+    BS.anti.lastYaw = yaw
+    if BS.anti.want and now < BS.anti.untilT then
+        local cur = math.atan2(look.X, look.Z)
+        local diff = (BS.anti.want - cur + math.pi) % (math.pi * 2) - math.pi
+        local step = math.rad(bsNum("BS_AS_Speed", 720)) * dt
+        local add = math.clamp(diff, -step, step)
+        local ny = cur + add
+        r.CFrame = CFrame.lookAt(r.Position, r.Position + Vector3.new(math.sin(ny), 0, math.cos(ny)))
+        if math.abs(diff) < math.rad(2) then
+            if not bsOn("BS_AS_Keep") then BS.anti.want = nil; BS.anti.untilT = 0 end
+        end
+    else
+        if not bsOn("BS_AS_Keep") or now >= BS.anti.untilT then
+            BS.anti.want = nil
+        end
+    end
+end
+
+-- ------------------------------------------------------------
+-- TARGETING / HIGHLIGHTS
+-- ------------------------------------------------------------
+BS.highlight = nil
+
+function BS:targetTick()
+    if not bsOn("BS_Target_On") then
+        if BS.highlight then pcall(function() BS.highlight:Destroy() end); BS.highlight = nil end
+        if not bsOn("BS_Cam_On") then BS.state.target = nil end
+        return
+    end
+    if BS.state.target and not BS.state.target.Parent then BS.state.target = nil end
+    if not BS.state.target then
+        local plr = self:pickTarget(bsNum("BS_Target_Range", 60), bsStr("BS_Target_Pick", "Closest"))
+        if plr then BS.state.target = plr.plr end
+    end
+    local tgt = BS.state.target
+    if tgt then
+        local root = self:parts(tgt)
+        local range = bsNum("BS_Target_MaxRange", 150)
+        if root then
+            local myRoot = self:root()
+            if myRoot and (root.Position - myRoot.Position).Magnitude > range then
+                if not bsOn("BS_Target_UnlockDeath") then BS.state.target = nil end
+            end
+        end
+    end
+    if bsOn("BS_Target_Highlight") and BS.state.target and BS.state.target.Character then
+        local char = BS.state.target.Character
+        local col = bsColor("BS_Target_Color", Color3.fromRGB(255, 64, 64))
+        if not BS.highlight or BS.highlight.Parent ~= char then
+            if BS.highlight then pcall(function() BS.highlight:Destroy() end) end
+            local h = Instance.new("Highlight")
+            h.Name = "ChillBShighlight"
+            h.FillColor = col
+            h.OutlineColor = col
+            h.FillTransparency = 0.6
+            h.OutlineTransparency = 0
+            h.Adornee = char
+            h.Parent = char
+            BS.highlight = h
+        else
+            BS.highlight.FillColor = col
+            BS.highlight.OutlineColor = col
+        end
+    elseif BS.highlight then
+        pcall(function() BS.highlight:Destroy() end)
+        BS.highlight = nil
+    end
+end
+
+function BS:toggleTargetLock()
+    if BS.state.target then
+        BS.state.target = nil
+        bsNotify("Target released", 2)
+    else
+        local plr = self:pickTarget(bsNum("BS_Target_Range", 60), bsStr("BS_Target_Pick", "Closest"))
+        if plr and plr.plr then
+            BS.state.target = plr.plr
+            bsNotify("Target: " .. playerLabel(plr.plr), 2)
+        else
+            bsNotify("No target in range", 2)
+        end
+    end
+end
+
+-- ------------------------------------------------------------
+-- CAMERA LOCK
+-- ------------------------------------------------------------
+function BS:camLockTick(dt)
+    if not bsOn("BS_Cam_On") then
+        if BS.state.camOn then
+            BS.state.camOn = false
+            local hum = self:hum()
+            if hum then hum.AutoRotate = true end
+        end
+        return
+    end
+    if not BS.state.camOn then return end
+    local tgt = BS.state.target
+    if not tgt then
+        local plr = self:pickTarget(bsNum("BS_Cam_Range", 50), bsStr("BS_Cam_Pick", "Closest"))
+        if plr and plr.plr then tgt = plr.plr; BS.state.target = tgt end
+    end
+    if not tgt then return end
+    local root, torso = self:parts(tgt)
+    if not torso then
+        if not bsOn("BS_Cam_Sticky") then BS.state.camOn = false end
+        return
+    end
+    self:camera(torso.Position, bsNum("BS_Cam_Strength", 80) / 100 * 0.9)
+    if bsOn("BS_Cam_CharLock") then
+        local myRoot = self:root()
+        local myHum = self:hum()
+        if myRoot and myHum then
+            myHum.AutoRotate = false
+            self:face(myRoot, torso.Position, math.clamp(dt * bsNum("BS_Cam_Smooth", 0.15) * 10, 0.05, 1))
+        end
+    end
+end
+
+-- ------------------------------------------------------------
+-- PATTERN CHECKER (dash trail dots)
+-- ------------------------------------------------------------
+BS.pattern = { lastPos = nil, folder = nil, count = 0 }
+
+function BS:patternDot(pos)
+    if not BS.pattern.folder then
+        local f = Instance.new("Folder")
+        f.Name = "ChillBSPattern"
+        f.Parent = Workspace
+        BS.pattern.folder = f
+    end
+    local maxDots = bsNum("BS_PC_Max", 600)
+    if BS.pattern.count >= maxDots then
+        local first = BS.pattern.folder:FindFirstChild("dot")
+        if first then first:Destroy(); BS.pattern.count = BS.pattern.count - 1 end
+    end
+    local size = bsNum("BS_PC_Size", 0.5)
+    local part = Instance.new("Part")
+    part.Name = "dot"
+    part.Shape = (bsStr("BS_PC_DotShape", "Ball") == "Block") and Enum.PartType.Block or Enum.PartType.Ball
+    part.Material = Enum.Material.Neon
+    part.Anchored = true
+    part.CanCollide = false
+    part.CanQuery = false
+    part.CanTouch = false
+    part.Size = Vector3.new(size, size, size)
+    part.Position = pos
+    part.Color = bsColor("BS_PC_Color", ACCENT)
+    part.Transparency = bsNum("BS_PC_Trans", 0) / 100
+    part.Parent = BS.pattern.folder
+    BS.pattern.count = BS.pattern.count + 1
+    if bsOn("BS_PC_Fade") then
+        local life = math.max(bsNum("BS_PC_Life", 4), 0.1)
+        TweenService:Create(part, TweenInfo.new(life), { Transparency = 1 }):Play()
+        task.delay(life, function()
+            if part and part.Parent then part:Destroy(); BS.pattern.count = math.max(BS.pattern.count - 1, 0) end
+        end)
+    end
+end
+
+function BS:patternStep()
+    if not bsOn("BS_PC_On") then
+        BS.pattern.lastPos = nil
+        return
+    end
+    local r = self:root()
+    if not r then return end
+    local speed = r.AssemblyLinearVelocity.Magnitude
+    local mode = bsStr("BS_PC_Mode", "While Dashing")
+    if mode == "While Dashing" and bsOn("BS_PC_SpeedTrig") and speed < bsNum("BS_PC_MinSpeed", 30) then return end
+    local spacing = math.max(bsNum("BS_PC_Spacing", 1), 0.2)
+    local last = BS.pattern.lastPos
+    if not last or (r.Position - last).Magnitude >= spacing then
+        BS.pattern.lastPos = r.Position
+        self:patternDot(r.Position + Vector3.new(0, bsNum("BS_PC_Height", -2.5), 0))
+    end
+end
+
+-- ------------------------------------------------------------
+-- STREAMER MODE
+-- ------------------------------------------------------------
+function BS:applyStreamer(on)
+    pcall(function()
+        StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.PlayerList, not (on and bsOn("BS_Str_HideList")))
+    end)
+    pcall(function()
+        StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Chat, not (on and bsOn("BS_Str_HideChat")))
+    end)
+    local hideNames = on and bsOn("BS_Str_HideOverhead")
+    for _, plr in ipairs(Players:GetPlayers()) do
+        local char = plr.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if hum then
+            hum.DisplayDistanceType = hideNames and Enum.HumanoidDisplayDistanceType.None or Enum.HumanoidDisplayDistanceType.Viewer
+        end
+        if on and bsOn("BS_Str_HideAvatars") and char then
+            for _, d in ipairs(char:GetDescendants()) do
+                if d:IsA("BasePart") then pcall(function() d.LocalTransparencyModifier = 1 end) end
+            end
+        elseif char then
+            for _, d in ipairs(char:GetDescendants()) do
+                if d:IsA("BasePart") then pcall(function() d.LocalTransparencyModifier = 0 end) end
+            end
+        end
+    end
+end
+
+-- ------------------------------------------------------------
+-- MISC DEFENSE
+-- ------------------------------------------------------------
+BS.antiSkill = { last = 0 }
+
+function BS:miscStep()
+    local hum = self:hum()
+    if hum then
+        if bsOn("BS_Misc_AntiRagdoll") then
+            if hum.PlatformStand then pcall(function() hum.PlatformStand = false end) end
+            local st = hum:GetState()
+            if st == Enum.HumanoidStateType.Ragdoll or st == Enum.HumanoidStateType.FallingDown then
+                pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+            end
+        end
+        if bsOn("BS_Misc_AlwaysRotate") then hum.AutoRotate = true end
+        if bsOn("BS_Misc_AntiStun") then
+            pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false) end)
+        end
+    end
+    if bsOn("BS_Misc_AntiSkill") then
+        local now = os.clock()
+        if now - BS.antiSkill.last > 0.8 then
+            local threat = self:enemyThreat(bsNum("BS_Misc_ASRange", 50))
+            if threat and threat.hum then
+                local tool = threat.hum.Parent and threat.hum.Parent:FindFirstChildOfClass("Tool")
+                if tool then
+                    BS.antiSkill.last = now
+                    self:jump(0.1)
+                end
+            end
+        end
+    end
+    if bsOn("BS_Tilt_Auto") then
+        local char = LocalPlayer.Character
+        if self:isTilted(char) then
+            task.spawn(function() pcall(function() BS:tiltHeal(false) end) end)
+        end
+    end
+end
+
+-- ------------------------------------------------------------
+-- SERVER POSITION
+-- ------------------------------------------------------------
+BS.serverPos = { samples = {}, sphere = nil, line = nil }
+
+function BS:serverPosStep()
+    local enabled = bsOn("BS_Misc_ServerPos")
+    if not enabled then
+        if BS.serverPos.sphere then
+            pcall(function() BS.serverPos.sphere:Destroy() end)
+            BS.serverPos.sphere = nil
+        end
+        if BS.serverPos.line then
+            pcall(function() BS.serverPos.line:Destroy() end)
+            BS.serverPos.line = nil
+        end
+        BS.serverPos.samples = {}
+        return
+    end
+    local r = self:root()
+    if not r then return end
+    local now = os.clock()
+    table.insert(BS.serverPos.samples, { t = now, p = r.Position })
+    while #BS.serverPos.samples > 0 and now - BS.serverPos.samples[1].t > 2 do
+        table.remove(BS.serverPos.samples, 1)
+    end
+    local extra = bsNum("BS_Misc_SPExtra", 0) / 1000
+    local serverPos = r.Position
+    for _, s in ipairs(BS.serverPos.samples) do
+        if s.t <= now - extra then serverPos = s.p; break end
+    end
+    if not BS.serverPos.sphere then
+        local p = Instance.new("Part")
+        p.Name = "ChillBSServerPos"
+        p.Shape = Enum.PartType.Ball
+        p.Size = Vector3.new(1.6, 1.6, 1.6)
+        p.Material = Enum.Material.Neon
+        p.Color = Color3.fromRGB(0, 255, 120)
+        p.Anchored = true
+        p.CanCollide = false
+        p.CanQuery = false
+        p.CanTouch = false
+        p.Parent = Workspace
+        BS.serverPos.sphere = p
+    end
+    BS.serverPos.sphere.Position = serverPos
+    if bsOn("BS_Misc_SPLine") then
+        if not BS.serverPos.line then
+            local l = Instance.new("Part")
+            l.Name = "ChillBSServerLine"
+            l.Material = Enum.Material.Neon
+            l.Color = Color3.fromRGB(0, 200, 255)
+            l.Anchored = true
+            l.CanCollide = false
+            l.CanQuery = false
+            l.CanTouch = false
+            l.Parent = Workspace
+            BS.serverPos.line = l
+        end
+        local line = BS.serverPos.line
+        local delta = r.Position - serverPos
+        if delta.Magnitude > 0.05 then
+            line.Size = Vector3.new(0.12, 0.12, delta.Magnitude)
+            line.CFrame = CFrame.lookAt(serverPos + delta * 0.5, r.Position)
+            line.Transparency = 0
+        else
+            line.Transparency = 1
+        end
+    elseif BS.serverPos.line then
+        pcall(function() BS.serverPos.line:Destroy() end)
+        BS.serverPos.line = nil
+    end
+end
+
+-- ------------------------------------------------------------
+-- FPS BOOSTER
+-- ------------------------------------------------------------
+BS.fpsSaved = nil
+
+function BS:applyFPS(on)
+    if on then
+        if not BS.fpsSaved then
+            BS.fpsSaved = {
+                shadows = Lighting.GlobalShadows,
+                fogEnd = Lighting.FogEnd,
+                quality = nil,
+                clock = Lighting.ClockTime,
+            }
+            pcall(function() BS.fpsSaved.quality = settings().Rendering.QualityLevel end)
+        end
+        local level = bsStr("BS_FPS_Level", "Off")
+        pcall(function()
+            if bsOn("BS_FPS_Shadows") or level ~= "Off" then Lighting.GlobalShadows = false end
+            if bsOn("BS_FPS_Fog") or level ~= "Off" then Lighting.FogEnd = 100000 end
+            if level == "Low" then
+                pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
+            elseif level == "Medium" then
+                pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level05 end)
+            elseif level == "High" then
+                pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level10 end)
+            end
+            if bsOn("BS_FPS_PostFX") or level == "Low" then
+                for _, e in ipairs(Lighting:GetChildren()) do
+                    if e:IsA("PostEffect") then e.Enabled = false end
+                end
+            end
+            if bsOn("BS_FPS_FlatLight") then Lighting.Ambient = Color3.fromRGB(140, 140, 140) end
+            if bsOn("BS_FPS_NoHighlights") then
+                for _, h in ipairs(Workspace:GetDescendants()) do
+                    if h:IsA("Highlight") and h.Name ~= "ChillBShighlight" then h.Enabled = false end
+                end
+            end
+        end)
+        if bsOn("BS_FPS_Cap") then
+            local cap = bsNum("BS_FPS_CapValue", 240)
+            if BS.fpsSaved and BS.fpsSaved.cap == nil then
+                pcall(function() if type(getfpscap) == "function" then BS.fpsSaved.cap = getfpscap() end end)
+            end
+            pcall(function() if type(setfpscap) == "function" then setfpscap(cap) end end)
+        end
+    else
+        local s = BS.fpsSaved
+        if s then
+            pcall(function()
+                Lighting.GlobalShadows = s.shadows
+                Lighting.FogEnd = s.fogEnd
+                Lighting.ClockTime = s.clock
+            end)
+            if s.quality ~= nil then
+                pcall(function() settings().Rendering.QualityLevel = s.quality end)
+            end
+            pcall(function()
+                for _, e in ipairs(Lighting:GetChildren()) do
+                    if e:IsA("PostEffect") then e.Enabled = true end
+                end
+            end)
+            -- Restore the FPS cap that was in place before we touched it.
+            -- Never force a fixed cap (e.g. 60) when disabling.
+            if s.cap ~= nil then
+                pcall(function() if type(setfpscap) == "function" then setfpscap(s.cap) end end)
+            end
+            BS.fpsSaved = nil
+        end
+    end
+end
+
+-- hide far players (uses a simple distance cull)
+function BS:farPlayersStep()
+    if not bsOn("BS_FPS_HideFar") then return end
+    local myRoot = self:root()
+    if not myRoot then return end
+    local dist = bsNum("BS_FPS_HideDist", 150)
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and plr.Character then
+            local root = plr.Character:FindFirstChild("HumanoidRootPart")
+            if root then
+                local far = (root.Position - myRoot.Position).Magnitude > dist
+                for _, d in ipairs(plr.Character:GetDescendants()) do
+                    if d:IsA("BasePart") then
+                        pcall(function() d.LocalTransparencyModifier = far and 1 or 0 end)
+                    end
+                end
+            end
+        end
+    end
+end
+
+-- ------------------------------------------------------------
+-- WIDGETS
+-- ------------------------------------------------------------
+BS.widgets = {}
+
+function BS:buildWidgets()
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "ChillBSWidgets"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 95
+    gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+
+    local function makePanel(name, y)
+        local frame = Instance.new("Frame")
+        frame.Name = name
+        frame.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+        frame.BackgroundTransparency = 0.15
+        frame.BorderSizePixel = 0
+        frame.Position = UDim2.new(0, 14, 0, y)
+        frame.Size = UDim2.fromOffset(210, 54)
+        frame.Visible = false
+        frame.Parent = gui
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(0, 8)
+        corner.Parent = frame
+        local stroke = Instance.new("UIStroke")
+        stroke.Color = ACCENT
+        stroke.Transparency = 0.4
+        stroke.Parent = frame
+        local title = Instance.new("TextLabel")
+        title.BackgroundTransparency = 1
+        title.Size = UDim2.new(1, -16, 0, 18)
+        title.Position = UDim2.fromOffset(8, 4)
+        title.Font = Enum.Font.GothamBold
+        title.TextSize = 12
+        title.TextColor3 = ACCENT
+        title.TextXAlignment = Enum.TextXAlignment.Left
+        title.Text = name
+        title.Parent = frame
+        local body = Instance.new("TextLabel")
+        body.Name = "Body"
+        body.BackgroundTransparency = 1
+        body.Size = UDim2.new(1, -16, 1, -24)
+        body.Position = UDim2.fromOffset(8, 20)
+        body.Font = Enum.Font.Gotham
+        body.TextSize = 11
+        body.TextColor3 = Color3.fromRGB(230, 230, 230)
+        body.TextXAlignment = Enum.TextXAlignment.Left
+        body.TextYAlignment = Enum.TextYAlignment.Top
+        body.TextWrapped = true
+        body.Text = ""
+        body.Parent = frame
+        makeDraggable(frame)
+        return { frame = frame, body = body }
+    end
+
+    BS.widgets.gui = gui
+    BS.widgets.target = makePanel("Target", 14)
+    BS.widgets.active = makePanel("Active", 74)
+    BS.widgets.keys = makePanel("Keybinds", 134)
+    makeDraggable(BS.widgets.target.frame)
+    makeDraggable(BS.widgets.active.frame)
+    makeDraggable(BS.widgets.keys.frame)
+    onCleanup(function() pcall(function() gui:Destroy() end) end)
+end
+
+function BS:widgetsStep()
+    local w = BS.widgets
+    if not w.gui then return end
+    -- target
+    local showTarget = bsOn("BS_Wid_Target")
+    w.target.frame.Visible = showTarget
+    if showTarget then
+        local tgt = BS.state.target
+        if not tgt then
+            local t = self:pickTarget(bsNum("BS_Target_Range", 60), bsStr("BS_Target_Pick", "Closest"))
+            tgt = t and t.plr
+        end
+        if tgt then
+            local root = self:parts(tgt)
+            local myRoot = self:root()
+            local d = (root and myRoot) and math.floor((root.Position - myRoot.Position).Magnitude) or 0
+            w.target.body.Text = playerLabel(tgt) .. "\n" .. d .. " studs"
+        else
+            w.target.body.Text = "No target"
+        end
+    end
+    -- active features
+    local showActive = bsOn("BS_Wid_Active")
+    w.active.frame.Visible = showActive
+    if showActive then
+        local list = {}
+        for _, id in ipairs(BS.toggleIds) do
+            local t = Toggles[id]
+            if t and t.Value and #list < 12 then
+                table.insert(list, (id:gsub("^BS_", ""):gsub("_On$", ""):gsub("_", " ")))
+            end
+        end
+        w.active.body.Text = (#list > 0) and table.concat(list, ", ") or "None"
+    end
+    -- keybind list
+    local showKeys = bsOn("BS_Wid_Keys")
+    w.keys.frame.Visible = showKeys
+    if showKeys then
+        local lines = {}
+        for _, def in ipairs(BS.techDefs or {}) do
+            local key = bsBind("BS_" .. def.id .. "_Key")
+            if key then table.insert(lines, def.label .. ": " .. key) end
+        end
+        for _, bindId in ipairs({ "BS_Target_Key", "BS_Cam_Key", "BS_AB_Key" }) do
+            local key = bsBind(bindId)
+            if key then table.insert(lines, (bindId:gsub("^BS_", ""):gsub("_Key$", ""):gsub("_", " ")) .. ": " .. key) end
+        end
+        w.keys.body.Text = (#lines > 0) and table.concat(lines, "\n") or "No keybinds set"
+    end
+end
+
+-- ------------------------------------------------------------
+-- TECH DISPATCH TABLE (labels used by widgets/list)
+-- ------------------------------------------------------------
+BS.techDefs = {
+    { id = "ILT",     label = "ILT",         fn = "techILT" },
+    { id = "Oreo",    label = "Oreo Tech",   fn = "techOreo" },
+    { id = "Twist",   label = "Twisted",     fn = "techTwisted" },
+    { id = "Supa",    label = "Supa Dash",   fn = "techSupa" },
+    { id = "Soli",    label = "Solitude",    fn = "techSolitude" },
+    { id = "Drag",    label = "Drag Tech",   fn = "techDrag" },
+    { id = "Lix",     label = "Lix Tech",    fn = "techLix" },
+    { id = "Twin",    label = "Twinne Dash", fn = "techTwinne" },
+    { id = "Loop",    label = "Loop Dash",   fn = "techLoop" },
+}
+
+-- ------------------------------------------------------------
+-- START (connections / loops)
+-- ------------------------------------------------------------
+function BS:Start()
+    -- key dispatch
+    connect(UserInputService.InputBegan, function(input)
+        if UserInputService:GetFocusedTextBox() then return end
+        for _, def in ipairs(BS.techDefs) do
+            if inputMatchesBind(input, "BS_" .. def.id .. "_Key") then
+                if bsOn("BS_" .. def.id .. "_On") then
+                    if isRagdolled(getHumanoid()) then
+                        bsNotify(def.label .. ": cannot use while ragdolled", 1.5)
+                    else
+                        local fn = BS[def.fn]
+                        if fn then task.spawn(function() pcall(fn, BS) end) end
+                    end
+                end
+            end
+        end
+        if inputMatchesBind(input, "BS_Tilt_Key") and bsOn("BS_Tilt_On") then
+            task.spawn(function() pcall(BS.tiltHeal, BS, true) end)
+        end
+        if inputMatchesBind(input, "BS_Target_Key") then BS:toggleTargetLock() end
+        if inputMatchesBind(input, "BS_Cam_Key") then
+            local mode = bsStr("BS_Cam_Mode", "Toggle")
+            if mode == "Hold" then
+                BS.state.camOn = true
+            else
+                BS.state.camOn = not BS.state.camOn
+            end
+            bsNotify(BS.state.camOn and "CamLock on" or "CamLock off", 1.5)
+        end
+        if inputMatchesBind(input, "BS_AB_Key") then
+            local t = Toggles["BS_AB_On"]
+            if t then pcall(function() t:SetValue(not t.Value) end) end
+        end
+    end)
+    connect(UserInputService.InputEnded, function(input)
+        if inputMatchesBind(input, "BS_Cam_Key") and bsStr("BS_Cam_Mode", "Toggle") == "Hold" then
+            BS.state.camOn = false
+        end
+    end)
+
+    -- heartbeat logic
+    connect(RunService.Heartbeat, function(dt)
+        if unloaded then return end
+        pcall(function() BS:autoBlockStep() end)
+        pcall(function() BS:miscStep() end)
+        pcall(function() BS:patternStep() end)
+        pcall(function() BS:targetTick() end)
+        pcall(function() BS:serverPosStep() end)
+        pcall(function() BS:widgetsStep() end)
+        pcall(function() BS:farPlayersStep() end)
+    end)
+
+    -- anti-snap + camlock on render (needs dt, camera priority)
+    RunService:BindToRenderStep("ChillBS_AntiSnap", Enum.RenderPriority.Character.Value + 1, function(dt)
+        if unloaded then return end
+        pcall(function() BS:antiSnapStep(dt) end)
+    end)
+    RunService:BindToRenderStep("ChillBS_CamLock", Enum.RenderPriority.Camera.Value + 1, function(dt)
+        if unloaded then return end
+        pcall(function() BS:camLockTick(dt) end)
+    end)
+    onCleanup(function()
+        pcall(function() RunService:UnbindFromRenderStep("ChillBS_AntiSnap") end)
+        pcall(function() RunService:UnbindFromRenderStep("ChillBS_CamLock") end)
+        pcall(function() BS:applyFPS(false) end)
+        pcall(function() BS:applyStreamer(false) end)
+        if BS.pattern.folder then pcall(function() BS.pattern.folder:Destroy() end) end
+        if BS.serverPos.sphere then pcall(function() BS.serverPos.sphere:Destroy() end) end
+        if BS.serverPos.line then pcall(function() BS.serverPos.line:Destroy() end) end
+        if BS.highlight then pcall(function() BS.highlight:Destroy() end) end
+    end)
+end
+
+-- ------------------------------------------------------------
+-- BUILD UI (called from buildUI with the new tabs)
+-- ------------------------------------------------------------
+function BS:Build(TechsTab, DefenseTab, QoLTab)
+    -- wrappers
+    local function T(box, id, text, default, cb)
+        table.insert(BS.toggleIds, id)
+        local opts = { Text = text, Default = default == true }
+        if cb then opts.Callback = cb end
+        return box:AddToggle(id, opts)
+    end
+    -- Chillui's slider Rounding is the number of decimal places, not the step size.
+    local function stepToDecimals(step)
+        step = tonumber(step) or 0
+        if step <= 0 then return 0 end
+        local d = 0
+        while step < 1 and d < 6 do step = step * 10; d = d + 1 end
+        return d
+    end
+    local function S(box, id, text, min, max, default, step, cb)
+        local opts = { Text = text, Min = min, Max = max, Default = default, Rounding = stepToDecimals(step) }
+        if cb then opts.Callback = cb end
+        return box:AddSlider(id, opts)
+    end
+    local function I(box, id, text, default, ph, cb)
+        local opts = { Text = text, Default = tostring(default or ""), Numeric = false, Finished = false, Placeholder = ph }
+        if cb then opts.Callback = cb end
+        return box:AddInput(id, opts)
+    end
+    local function D(box, id, text, values, default, cb)
+        local opts = { Text = text, Values = values, Default = default }
+        if cb then opts.Callback = cb end
+        return box:AddDropdown(id, opts)
+    end
+    local function K(box, id, text, default)
+        return box:AddKeyPicker(id, { Text = text, Default = default or "None", Mode = "Toggle", NoUI = true })
+    end
+
+    ------------------------------------------------------------
+    -- TECHS TAB
+    ------------------------------------------------------------
+    local ilt = addGroup(TechsTab, "Left", "Instant Lethal (ILT)", "zap")
+    T(ilt, "BS_ILT_On", "Enable ILT", false)
+    K(ilt, "BS_ILT_Key", "Activate Key", "None")
+    T(ilt, "BS_ILT_Cam", "Aim Lock (Camera)", false)
+    S(ilt, "BS_ILT_CamStr", "Aim Lock Strength", 0.01, 1, 0.15, 0.01)
+    T(ilt, "BS_ILT_Jump", "Auto Jump", false)
+    S(ilt, "BS_ILT_JumpStr", "Jump Strength", 0, 100, 0, 1)
+    T(ilt, "BS_ILT_YFling", "Y Fling", false)
+    S(ilt, "BS_ILT_YStr", "Y Fling Strength", 20, 200, 80, 1)
+    T(ilt, "BS_ILT_Turn", "90° Turn on Start", false)
+    D(ilt, "BS_ILT_TurnDir", "Turn Direction", { "Left", "Right" }, "Left")
+    S(ilt, "BS_ILT_Weak", "Weak Phase Strength", 0, 200, 20, 1)
+    S(ilt, "BS_ILT_Strong", "Strong Phase Strength", 0, 300, 100, 1)
+
+    local oreo = addGroup(TechsTab, "Left", "Oreo Tech", "rotate-cw")
+    T(oreo, "BS_Oreo_On", "Enable Oreo", false)
+    K(oreo, "BS_Oreo_Key", "Activate Key", "None")
+    S(oreo, "BS_Oreo_TurnDelay", "Turn Delay (s)", 0, 2, 0.5, 0.05)
+    S(oreo, "BS_Oreo_PostDelay", "Post Delay (s)", 0, 2, 0.5, 0.05)
+    S(oreo, "BS_Oreo_TurnAngle", "Turn Angle (°)", 0, 360, 180, 1)
+    T(oreo, "BS_Oreo_Dash", "Dash on Turn", false)
+    T(oreo, "BS_Oreo_Cam", "Camera Follow", false)
+    S(oreo, "BS_Oreo_CamStr", "Camera Strength", 0.01, 1, 0.15, 0.01)
+    T(oreo, "BS_Oreo_CharLock", "Character Lock", false)
+
+    local twist = addGroup(TechsTab, "Left", "Twisted", "git-branch")
+    T(twist, "BS_Twist_On", "Enable Twisted", false)
+    K(twist, "BS_Twist_Key", "Activate Key", "None")
+    D(twist, "BS_Twist_Dir", "Direction", { "Left", "Right" }, "Left")
+    S(twist, "BS_Twist_Angle", "Turn Angle (°)", 0, 360, 90, 1)
+    S(twist, "BS_Twist_Dist", "Distance (studs)", 1, 20, 5, 0.5)
+    S(twist, "BS_Twist_Timeout", "Time Out (s)", 0.1, 3, 0.7, 0.05)
+    T(twist, "BS_Twist_Cam", "Camera Lock", false)
+    T(twist, "BS_Twist_CharLock", "Character Lock", false)
+
+    local supa = addGroup(TechsTab, "Left", "Supa Dash", "rocket")
+    T(supa, "BS_Supa_On", "Enable Supa Dash", false)
+    K(supa, "BS_Supa_Key", "Activate Key", "None")
+    S(supa, "BS_Supa_Delay", "Dash Delay (s)", 0, 1, 0.285, 0.005)
+    T(supa, "BS_Supa_Cooldown", "Use Cooldown", false)
+    S(supa, "BS_Supa_CDTime", "Cooldown (s)", 0, 15, 4.9, 0.1)
+    S(supa, "BS_Supa_Back", "Tween Back Distance", 0, 20, 3, 0.5)
+    S(supa, "BS_Supa_Speed", "Tween Speed (s)", 0.05, 2, 0.5, 0.05)
+
+    local soli = addGroup(TechsTab, "Right", "Solitude", "wind")
+    T(soli, "BS_Soli_On", "Enable Solitude", false)
+    K(soli, "BS_Soli_Key", "Activate Key", "None")
+    D(soli, "BS_Soli_JumpMode", "Jump Mode", { "Before Dash", "After Dash", "Off" }, "Before Dash")
+    S(soli, "BS_Soli_JumpHold", "Jump Hold (s)", 0.02, 0.5, 0.08, 0.01)
+    S(soli, "BS_Soli_JumpDelay", "Jump → Dash Delay (s)", 0, 0.5, 0.08, 0.01)
+    D(soli, "BS_Soli_CamMode", "Camera Mode", { "Off", "Hold" }, "Off")
+    S(soli, "BS_Soli_CamStr", "Camera Strength", 0.01, 1, 0.25, 0.01)
+    S(soli, "BS_Soli_CamHold", "Camera Hold (s)", 0.05, 2, 0.3, 0.05)
+
+    local drag = addGroup(TechsTab, "Right", "Drag Tech", "move")
+    T(drag, "BS_Drag_On", "Enable Drag Tech", false)
+    K(drag, "BS_Drag_Key", "Activate Key", "None")
+    S(drag, "BS_Drag_Dist", "Distance (studs)", 1, 20, 5, 0.5)
+    S(drag, "BS_Drag_Dur", "Tween Duration (s)", 0.05, 1, 0.2, 0.01)
+    S(drag, "BS_Drag_Lock", "Lock Time (s)", 0, 2, 0.5, 0.05)
+    T(drag, "BS_Drag_Cam", "Camera Lock", false)
+    S(drag, "BS_Drag_CamStr", "Camera Strength", 0.01, 1, 0.15, 0.01)
+    T(drag, "BS_Drag_CharLock", "Character Lock", false)
+
+    local lix = addGroup(TechsTab, "Right", "Lix Tech", "align-center")
+    T(lix, "BS_Lix_On", "Enable Lix Tech", false)
+    K(lix, "BS_Lix_Key", "Activate Key", "None")
+    S(lix, "BS_Lix_Delay", "Delay (s)", 0, 1, 0.1, 0.01)
+    S(lix, "BS_Lix_Dur", "Dash Duration (s)", 0, 1, 0.1, 0.01)
+    T(lix, "BS_Lix_Dash", "Dash on Activate", false)
+    D(lix, "BS_Lix_OutDir", "Out Direction", { "Left", "Right" }, "Right")
+    S(lix, "BS_Lix_SnapTime", "Snap Time (s)", 0.01, 0.5, 0.08, 0.01)
+    S(lix, "BS_Lix_Depth", "Under Depth", 0, 10, 3, 0.5)
+    S(lix, "BS_Lix_Hold", "Hold Time (s)", 0, 1, 0.2, 0.01)
+    T(lix, "BS_Lix_Face", "Face Target", true)
+    T(lix, "BS_Lix_Cam", "Camera Lock", false)
+    S(lix, "BS_Lix_CamStr", "Camera Strength", 0.01, 1, 0.15, 0.01)
+    T(lix, "BS_Lix_CharLock", "Character Lock", false)
+
+    local twin = addGroup(TechsTab, "Right", "Twinne Dash", "infinity")
+    T(twin, "BS_Twin_On", "Enable Twinne Dash", false)
+    K(twin, "BS_Twin_Key", "Activate Key", "None")
+    T(twin, "BS_Twin_Jump", "Jump on Start", true)
+    T(twin, "BS_Twin_Dash", "Dash on Start", true)
+    S(twin, "BS_Twin_Dur", "Duration (s)", 0.1, 2, 0.5, 0.05)
+    S(twin, "BS_Twin_Size", "Pattern Size", 3, 24, 9, 0.5)
+    S(twin, "BS_Twin_Arc", "Arc Height", 0, 20, 5, 0.5)
+    D(twin, "BS_Twin_Side", "Side", { "Normal", "Reverse" }, "Normal")
+    S(twin, "BS_Twin_Hold", "Hold Time (s)", 0, 1, 0.2, 0.01)
+    S(twin, "BS_Twin_Range", "Range", 5, 100, 40, 1)
+    T(twin, "BS_Twin_Cam", "Camera Lock", false)
+    S(twin, "BS_Twin_CamStr", "Camera Strength", 0.01, 1, 0.2, 0.01)
+
+    local loop = addGroup(TechsTab, "Right", "Loop Dash", "refresh-cw")
+    T(loop, "BS_Loop_On", "Enable Loop Dash", false)
+    K(loop, "BS_Loop_Key", "Activate Key", "None")
+    T(loop, "BS_Loop_Dash", "Dash on Start", true)
+    D(loop, "BS_Loop_Side", "Side", { "Left", "Right" }, "Right")
+    S(loop, "BS_Loop_Size", "Loop Size", 2, 24, 8, 0.5)
+    S(loop, "BS_Loop_Time", "Loop Time (s)", 0.1, 2, 0.45, 0.05)
+    S(loop, "BS_Loop_Hold", "Hold Time (s)", 0, 1, 0.25, 0.01)
+    S(loop, "BS_Loop_Range", "Range", 5, 100, 40, 1)
+    S(loop, "BS_Loop_StartDelay", "Start Delay (s)", 0, 0.5, 0.05, 0.01)
+    T(loop, "BS_Loop_Face", "Face Target", true)
+    T(loop, "BS_Loop_CamLock", "Camera Lock", false)
+
+    local tilt = addGroup(TechsTab, "Right", "Tilt Heal", "heart-pulse")
+    T(tilt, "BS_Tilt_On", "Enable Tilt Heal", false)
+    K(tilt, "BS_Tilt_Key", "Heal Key", "None")
+    T(tilt, "BS_Tilt_Auto", "Auto Heal", false)
+    S(tilt, "BS_Tilt_AutoEvery", "Auto Check Interval (s)", 0.1, 2, 0.6, 0.05)
+    S(tilt, "BS_Tilt_Cooldown", "Cooldown (s)", 0, 2, 0.35, 0.05)
+    tilt:AddButton({ Text = "Heal Now", Func = function() pcall(function() BS:tiltHeal(true) end) end })
+
+    ------------------------------------------------------------
+    -- BACKDASH CANCELS (moved from the old Macros tab)
+    ------------------------------------------------------------
+    local bd = addGroup(TechsTab, "Left", "Backdash Cancels", "keyboard")
+    bd:AddLabel({ Text = "Equip a move (1-4), hold S and press Q to dash backward, then click to cancel into the move. Keybinds are in the Home tab.", DoesWrap = true })
+    local BD_KEYS = { Enum.KeyCode.One, Enum.KeyCode.Two, Enum.KeyCode.Three, Enum.KeyCode.Four }
+    for i = 1, 4 do
+        local bdId = "Backdash" .. i
+        local bdKey = BD_KEYS[i]
+        local bdBusy = false
+        T(bd, "Macro_" .. bdId .. "_Enabled", "Backdash " .. i, false)
+        connect(UserInputService.InputBegan, function(input, processed)
+            if processed or bdBusy or unloaded then return end
+            if UserInputService:GetFocusedTextBox() then return end
+            local tog = Toggles["Macro_" .. bdId .. "_Enabled"]
+            if not (tog and tog.Value) then return end
+            if not inputMatchesBind(input, "Macro_" .. bdId .. "_Key") then return end
+            bdBusy = true
+            task.spawn(function()
+                local ok, err = pcall(function()
+                    fireKey(bdKey)
+                    waitMs(25)
+                    keyDown(Enum.KeyCode.S)
+                    waitMs(6)
+                    fireKey(Enum.KeyCode.Q)
+                    waitMs(16)
+                    clickMouse()
+                    keyUp(Enum.KeyCode.S)
+                    waitMs(20)
+                    fireKey(bdKey)
+                end)
+                if not ok then warn("[Backdash " .. i .. "]", err) end
+                bdBusy = false
+            end)
+        end)
+    end
+
+    ------------------------------------------------------------
+    -- DEFENSE TAB
+    ------------------------------------------------------------
+    local ab = addGroup(DefenseTab, "Left", "Auto Block / Black Flash", "shield")
+    T(ab, "BS_AB_On", "Auto Block", false)
+    K(ab, "BS_AB_Key", "Toggle Key", "None")
+    S(ab, "BS_AB_Range", "Block Range (studs)", 3, 60, 14, 1)
+    S(ab, "BS_AB_Hold", "Block Hold (s)", 0.05, 1, 0.18, 0.01)
+    S(ab, "BS_AB_DashSpeed", "Dash Detect Speed", 5, 200, 42, 1)
+    T(ab, "BS_AB_Punish", "Black Flash Punish", false)
+    S(ab, "BS_AB_PunishRange", "Punish Range (studs)", 1, 30, 8, 0.5)
+    S(ab, "BS_AB_CatchDelay", "Punish Delay (ms)", 0, 500, 120, 5)
+
+    local as = addGroup(DefenseTab, "Left", "Anti-Snap", "lock")
+    T(as, "BS_AS_On", "Anti-Snap", false)
+    S(as, "BS_AS_Speed", "Turn Speed (°/s)", 60, 2000, 720, 10)
+    T(as, "BS_AS_Keep", "Keep Turning", true)
+    S(as, "BS_AS_Finish", "Finish Time (s)", 0.1, 2, 0.6, 0.05)
+
+    local tgt = addGroup(DefenseTab, "Left", "Targeting", "crosshair")
+    T(tgt, "BS_Target_On", "Enable Targeting", false)
+    K(tgt, "BS_Target_Key", "Lock Key", "None")
+    D(tgt, "BS_Target_Pick", "Pick By", { "Closest", "Lowest Health", "Highest Health" }, "Closest")
+    S(tgt, "BS_Target_Range", "Pick Range (studs)", 5, 300, 60, 1)
+    S(tgt, "BS_Target_MaxRange", "Max Lock Range (studs)", 5, 500, 150, 1)
+    T(tgt, "BS_Target_UnlockDeath", "Unlock On Death", false)
+    T(tgt, "BS_Target_Highlight", "Highlight", true):AddColorPicker("BS_Target_Color", { Default = Color3.fromRGB(255, 64, 64), Title = "Highlight Color" })
+
+    local cam = addGroup(DefenseTab, "Left", "Camera Lock", "video")
+    T(cam, "BS_Cam_On", "Enable CamLock", false)
+    K(cam, "BS_Cam_Key", "Lock Key", "None")
+    D(cam, "BS_Cam_Mode", "Hold Or Toggle", { "Toggle", "Hold" }, "Toggle")
+    T(cam, "BS_Cam_Sticky", "Sticky Target", true)
+    S(cam, "BS_Cam_Strength", "Lock Strength (%)", 1, 100, 80, 1)
+    S(cam, "BS_Cam_Smooth", "Smoothness", 0.01, 1, 0.15, 0.01)
+    S(cam, "BS_Cam_Range", "Lock Range (studs)", 5, 300, 50, 1)
+    D(cam, "BS_Cam_Pick", "Lock On", { "Closest", "Lowest Health" }, "Closest")
+    T(cam, "BS_Cam_CharLock", "Character Lock", false)
+
+    local pc = addGroup(DefenseTab, "Right", "Pattern Checker", "activity")
+    T(pc, "BS_PC_On", "Enable Pattern Checker", false)
+    K(pc, "BS_PC_Key", "Toggle Key", "None")
+    D(pc, "BS_PC_Mode", "Mode", { "While Dashing", "Always" }, "While Dashing")
+    T(pc, "BS_PC_SpeedTrig", "Speed Trigger", true)
+    S(pc, "BS_PC_MinSpeed", "Min Speed", 5, 200, 30, 1)
+    S(pc, "BS_PC_Spacing", "Spacing", 0.2, 10, 1, 0.1)
+    S(pc, "BS_PC_Size", "Dot Size", 0.1, 3, 0.5, 0.05)
+    S(pc, "BS_PC_Life", "Lifetime (s)", 0.5, 20, 4, 0.5)
+    S(pc, "BS_PC_Height", "Height Offset", -10, 10, -2.5, 0.1)
+    D(pc, "BS_PC_DotShape", "Dot Shape", { "Ball", "Block" }, "Ball")
+    T(pc, "BS_PC_Fade", "Fade Out", true)
+    T(pc, "BS_PC_Glow", "Glow", false)
+    T(pc, "BS_PC_ShowAbove", "Show Above All", false)
+    S(pc, "BS_PC_Max", "Max Dots", 50, 2000, 600, 10)
+    pc:AddColorPicker("BS_PC_Color", { Default = ACCENT, Title = "Dot Color" })
+
+    local str = addGroup(DefenseTab, "Right", "Streamer Mode", "eye-off")
+    T(str, "BS_Str_On", "Enable Streamer Mode", false, function(on) pcall(function() BS:applyStreamer(on) end) end)
+    D(str, "BS_Str_Alias", "Alias Style", { "Player #", "Anonymous", "Streamer" }, "Player #")
+    T(str, "BS_Str_HideSelf", "Hide Self", true)
+    T(str, "BS_Str_HideOverhead", "Hide Overhead Names", true)
+    T(str, "BS_Str_HideAvatars", "Hide Avatars", true)
+    T(str, "BS_Str_HideList", "Hide Player List", true)
+    T(str, "BS_Str_HideChat", "Hide Chat", false)
+    str:AddButton({ Text = "Apply Streamer Settings", Func = function() pcall(function() BS:applyStreamer(bsOn("BS_Str_On")) end); bsNotify("Streamer settings applied", 2) end })
+
+    local misc = addGroup(DefenseTab, "Right", "Misc Defense", "wrench")
+    T(misc, "BS_Misc_AntiStun", "Anti-Stun", false)
+    T(misc, "BS_Misc_AntiRagdoll", "Anti-Ragdoll", false)
+    T(misc, "BS_Misc_AlwaysRotate", "Always Rotate", false)
+    T(misc, "BS_Misc_AntiSkill", "Anti-Skill Dodge", false)
+    S(misc, "BS_Misc_ASRange", "Anti-Skill Range", 5, 150, 50, 1)
+    T(misc, "BS_Misc_ServerPos", "Server Position", false)
+    T(misc, "BS_Misc_SPLine", "Server Position Line", true)
+    S(misc, "BS_Misc_SPExtra", "Extra Lag (ms)", 0, 1000, 0, 5)
+
+    ------------------------------------------------------------
+    -- QOL: FPS BOOSTER + WIDGETS
+    ------------------------------------------------------------
+    local fps = addGroup(QoLTab, "Right", "FPS Booster", "gauge")
+    D(fps, "BS_FPS_Level", "Quality Level", { "Off", "Low", "Medium", "High" }, "Off", function() BS:applyFPS(bsOn("BS_FPS_Master")) end)
+    T(fps, "BS_FPS_Master", "Enable FPS Booster", false, function(on) BS:applyFPS(on) end)
+    T(fps, "BS_FPS_Shadows", "No Shadows", false, function() if bsOn("BS_FPS_Master") then BS:applyFPS(true) end end)
+    T(fps, "BS_FPS_PostFX", "No Post FX", false, function() if bsOn("BS_FPS_Master") then BS:applyFPS(true) end end)
+    T(fps, "BS_FPS_Fog", "No Fog", false, function() if bsOn("BS_FPS_Master") then BS:applyFPS(true) end end)
+    T(fps, "BS_FPS_Highlights", "No Highlights", false, function() if bsOn("BS_FPS_Master") then BS:applyFPS(true) end end)
+    T(fps, "BS_FPS_FlatLight", "Flat Lighting", false, function() if bsOn("BS_FPS_Master") then BS:applyFPS(true) end end)
+    T(fps, "BS_FPS_Cap", "FPS Cap", false, function(on)
+        if not bsOn("BS_FPS_Master") then return end
+        if on then
+            BS:applyFPS(true)
+        else
+            -- Turning the cap off restores whatever cap existed before we touched it.
+            -- Never forces a fixed value (e.g. 60) when disabled.
+            if BS.fpsSaved and BS.fpsSaved.cap ~= nil then
+                local prev = BS.fpsSaved.cap
+                BS.fpsSaved.cap = nil
+                pcall(function() if type(setfpscap) == "function" then setfpscap(prev) end end)
+            end
+        end
+    end)
+    S(fps, "BS_FPS_CapValue", "FPS Cap Value", 30, 9999, 240, 1, function() if bsOn("BS_FPS_Master") and bsOn("BS_FPS_Cap") then BS:applyFPS(true) end end)
+    T(fps, "BS_FPS_HideFar", "Hide Far Players", false)
+    S(fps, "BS_FPS_HideDist", "Hide Distance (studs)", 20, 2000, 150, 5)
+
+    local wid = addGroup(QoLTab, "Right", "Widgets", "layout")
+    T(wid, "BS_Wid_Target", "Target Widget", false)
+    T(wid, "BS_Wid_Active", "Active Features Widget", false)
+    T(wid, "BS_Wid_Keys", "Keybind Widget", false)
+    BS:buildWidgets()
+end
+
+
 local function buildUI()
 
 local Window = Library:CreateWindow({
@@ -439,8 +2027,6 @@ local CombatTab    = Window:AddTab("Combat",          "swords")
 
 local DashesTab    = Window:AddTab("Dashes",          "move-horizontal")
 
-local MacrosTab    = Window:AddTab("Macros",          "keyboard")
-
 local FlingTab     = Window:AddTab("Fling",           "tornado")
 
 local PlayerTab    = Window:AddTab("Player",          "user")
@@ -452,6 +2038,10 @@ local LoaderTab    = Window:AddTab("Loader",          "download")
 local QoLTab       = Window:AddTab("Quality of Life", "sparkles")
 
 local SettingsTab  = Window:AddTab("Settings",        "settings")
+
+local TechsTab     = Window:AddTab("Techs",           "zap")
+
+local DefenseTab   = Window:AddTab("Defense",         "shield")
 
 ------------------------------------------------------------
 
@@ -512,12 +2102,6 @@ do
     addKeybind("Game Dash Key (Faster Dashes)",  "Keybind_GameDash",  "Q")
 
     addKeybind("Lock-On (toggle)",               "LockOn_Key",        "T")
-
-    addKeybind("Instant Twisted (run)",          "InstantTwisted_Key","B")
-
-    addKeybind("V1 Tech (run)",                  "Tech_V1_Key",       "G")
-
-    addKeybind("Dripzdash (run)",                "Tech_Dripzdash_Key","H")
 
     local RejoinBox = addGroup(HomeTab, "Right", "Rejoin", "refresh-cw")
 
@@ -2366,1263 +3950,6 @@ end
 
 ------------------------------------------------------------
 
--- MACROS TAB
-
-------------------------------------------------------------
-
-do
-
-    -- ============================================================
-
-    -- TECHS — V1, Dripzdash
-
-    -- No floating GUI, no loadstring. Every setting lives in this menu.
-
-    -- Each tech has its own Enabled + Auto Jump toggle. With Auto Jump off,
-    -- the tech still fires but you jump yourself (safer for macro checks).
-
-    -- ============================================================
-
-    local TechBox = addGroup(MacrosTab,"Left","Techs","zap")
-
-    local techBusy = false
-    local techNoclip = false
-    local techConns = {}
-
-    local DASH_ANIMS = { ["rbxassetid://10503381238"]=true, ["rbxassetid://13379003796"]=true }
-
-    local TECH_DEFS = {
-        { key="V1",        name="V1",           mode="v1",    accuracy=15,   cancel=0.40, jump=55, lockOn=false, lockPrecision=54, lockDelay=4 },
-        { key="Dripzdash", name="Dripzdash",    mode="v2",    accuracy=0.25, cancel=0.40, jump=55, lockOn=false, lockPrecision=54, lockDelay=4 },
-    }
-
-    local function techToggle(def, suffix)
-        local t = Toggles["Tech_"..def.key.."_"..suffix]
-        return t and t.Value == true
-    end
-
-    local function techNum(def, suffix, default)
-        local o = Options["Tech_"..def.key.."_"..suffix]
-        return tonumber(o and o.Value) or default
-    end
-
-    -- Build the UI: one group, every tech is a toggle with its own settings
-    for _,def in ipairs(TECH_DEFS) do
-        local pre = "Tech_"..def.key.."_"
-        TechBox:AddToggle(pre.."Enabled",  { Text=def.name, Default=false })
-        TechBox:AddToggle(pre.."AutoJump", { Text="   Auto Jump", Default=true })
-        TechBox:AddInput(pre.."Ping",      { Text="   Ping Delay (ms)", Default="0", Numeric=true, Finished=false, Placeholder="0-2000" })
-        TechBox:AddInput(pre.."Accuracy",  { Text="   Accuracy (studs)", Default=tostring(def.accuracy), Numeric=true, Finished=false, Placeholder="0-200" })
-        TechBox:AddInput(pre.."Cancel",    { Text="   Cancel Time (s)", Default=tostring(def.cancel), Numeric=true, Finished=false, Placeholder="0.1-2" })
-        TechBox:AddInput(pre.."JumpPower", { Text="   Jump Power", Default=tostring(def.jump), Numeric=true, Finished=false, Placeholder="0-200" })
-        if def.lockOn then
-            TechBox:AddToggle(pre.."LockOn", { Text="   Lock On", Default=true })
-            TechBox:AddInput(pre.."LockPrecision", { Text="   Lock Precision (%)", Default=tostring(def.lockPrecision), Numeric=true, Finished=false })
-        end
-    end
-
-    TechBox:AddLabel({ Text="Techs fire on the dash uppercut when enabled. Auto Jump OFF = no automatic jump (you jump manually). Keybinds for each tech are in the Home tab.", DoesWrap=true })
-
-    local function techFireDash()
-        local c = LocalPlayer.Character
-        if not c then return end
-        local rm = c:FindFirstChild("Communicate")
-        if rm then rm:FireServer({ Dash=Enum.KeyCode.W, Key=Enum.KeyCode.Q, Goal="KeyPress" }) end
-    end
-
-    local function techClip()
-        techNoclip = false
-        local c = LocalPlayer.Character
-        if not c then return end
-        local h = c:FindFirstChildOfClass("Humanoid")
-        if h then h.AutoRotate = true end
-    end
-
-    local function techForceCancel()
-        techClip()
-        local c = LocalPlayer.Character
-        local root = c and c:FindFirstChild("HumanoidRootPart")
-        if not root then return end
-        for _,obj in pairs(root:GetChildren()) do
-            if obj:IsA("BodyVelocity") or obj:IsA("LinearVelocity") or obj:IsA("Attachment") or obj:IsA("BodyAngularVelocity") then
-                obj:Destroy()
-            end
-        end
-        root.AssemblyLinearVelocity = Vector3.zero
-    end
-
-    local function techGetTorso(accuracy)
-        local c = LocalPlayer.Character
-        if not c then return nil end
-        local root = c:FindFirstChild("HumanoidRootPart")
-        if not root then return nil end
-        local params = OverlapParams.new()
-        params.FilterType = Enum.RaycastFilterType.Exclude
-        params.FilterDescendantsInstances = { c }
-        local parts = workspace:GetPartBoundsInRadius(root.Position, accuracy + 30, params)
-        local target, dist = nil, 999
-        for _,part in pairs(parts) do
-            local model = part:FindFirstAncestorOfClass("Model")
-            if model and model:FindFirstChild("Humanoid") and model ~= c then
-                local torso = model:FindFirstChild("UpperTorso") or model:FindFirstChild("Torso") or model:FindFirstChild("HumanoidRootPart")
-                if torso then
-                    local d = (root.Position - torso.Position).Magnitude
-                    if d < dist then dist = d; target = torso end
-                end
-            end
-        end
-        return target
-    end
-
-    local function techLockOn(root, torso, precision)
-        if not root or not root.Parent or not torso or not torso.Parent then return end
-        local look = CFrame.lookAt(root.Position, Vector3.new(torso.Position.X, root.Position.Y, torso.Position.Z))
-        root.CFrame = root.CFrame:Lerp(look, math.clamp(precision/100, 0, 1))
-    end
-
-    local function techWatch(body, done)
-        local conn
-        conn = RunService.Heartbeat:Connect(function()
-            local stop = body()
-            if stop then
-                if conn then conn:Disconnect() end
-                for i,c in ipairs(techConns) do if c == conn then table.remove(techConns, i) break end end
-                done()
-            end
-        end)
-        techConns[#techConns+1] = conn
-        return conn
-    end
-
-    local function techRun(def)
-        if techBusy or unloaded then return end
-        if not techToggle(def, "Enabled") then return end
-        local c = LocalPlayer.Character
-        local root = c and c:FindFirstChild("HumanoidRootPart")
-        local humanoid = c and c:FindFirstChildOfClass("Humanoid")
-        if not root or not humanoid then return end
-
-        local ping     = math.clamp(techNum(def,"Ping",0), 0, 2000)
-        local accuracy = techNum(def,"Accuracy",def.accuracy)
-        local cancel   = techNum(def,"Cancel",def.cancel)
-        local jumpPow  = techNum(def,"JumpPower",def.jump)
-        local autoJump = techToggle(def,"AutoJump")
-
-        techBusy = true
-        task.wait(0.38 + ping/1000)
-        if unloaded then techBusy = false; return end
-
-        local torso = techGetTorso(accuracy)
-        if not torso then techBusy = false; techClip(); return end
-
-        if autoJump then
-            root.AssemblyLinearVelocity = Vector3.new(root.AssemblyLinearVelocity.X, jumpPow, root.AssemblyLinearVelocity.Z)
-        end
-        techFireDash()
-        humanoid.AutoRotate = false
-
-        local forward = (torso.Position - root.Position).Unit
-        local side = Vector3.new(-forward.Z, 0, forward.X)
-        local startT = tick()
-        local bav = Instance.new("BodyAngularVelocity")
-        bav.MaxTorque = Vector3.new(0,1000000,0); bav.P = 15000; bav.Parent = root
-
-        local function cleanup()
-            if bav and bav.Parent then bav:Destroy() end
-            techBusy = false
-        end
-
-        if def.mode == "v2" then
-            local flipped = false
-            techWatch(function()
-                if unloaded or not torso.Parent or not root.Parent then return true end
-                local elapsed = tick() - startT
-                if elapsed >= accuracy and not flipped then
-                    root.CFrame = root.CFrame * CFrame.Angles(0, math.pi, 0)
-                    flipped = true
-                end
-                local distXZ = (Vector2.new(root.Position.X, root.Position.Z) - Vector2.new(torso.Position.X, torso.Position.Z)).Magnitude
-                if elapsed > cancel and distXZ < 2.2 then techForceCancel(); return true end
-                if elapsed > 1.5 then techClip(); return true end
-                return false
-            end, cleanup)
-            return
-        end
-
-        -- V1/Dripzdash spiral steering toward the torso
-        local useLock = def.lockOn and techToggle(def,"LockOn")
-        local lockPrecision = techNum(def,"LockPrecision",def.lockPrecision or 54)
-
-        techWatch(function()
-            if unloaded or not torso.Parent or not root.Parent then return true end
-            local elapsed = tick() - startT
-            local tpos, rpos = torso.Position, root.Position
-            local angle = (elapsed/0.45) * (math.pi/1.5)
-            local radius = accuracy * (1 - math.clamp(elapsed/0.45,0,1))
-            local target = tpos + (side*math.cos(angle) + forward*math.sin(angle))*radius
-            local look = CFrame.lookAt(rpos, Vector3.new(target.X, rpos.Y, target.Z))
-            local rel = root.CFrame:Inverse() * look
-            local _,y,_ = rel:ToEulerAnglesXYZ()
-            if bav and bav.Parent then bav.AngularVelocity = Vector3.new(0, math.clamp(y*30,-200,200), 0) end
-            if useLock and elapsed > 0.1 then techLockOn(root, torso, lockPrecision) end
-            local distXZ = (Vector2.new(rpos.X, rpos.Z) - Vector2.new(tpos.X, tpos.Z)).Magnitude
-            if elapsed > cancel and distXZ < 2.2 then techForceCancel(); return true end
-            if elapsed > 1.5 then techClip(); return true end
-            return false
-        end, cleanup)
-    end
-
-    -- Trigger automatically on the dash uppercut animation
-    local function techSetupChar(char)
-        local hum = char and char:FindFirstChildOfClass("Humanoid")
-        if not hum then return end
-        local animator = hum:FindFirstChildOfClass("Animator") or hum:WaitForChild("Animator",5)
-        if not animator then return end
-        connect(animator.AnimationPlayed, function(track)
-            if unloaded or techBusy then return end
-            local id = track.Animation and track.Animation.AnimationId
-            if not id or not DASH_ANIMS[id] then return end
-            for _,def in ipairs(TECH_DEFS) do
-                if techToggle(def,"Enabled") then techRun(def); return end
-            end
-        end)
-    end
-
-    if LocalPlayer.Character then task.spawn(techSetupChar, LocalPlayer.Character) end
-    connect(LocalPlayer.CharacterAdded, function(char) task.spawn(techSetupChar, char) end)
-
-    -- Manual keybind triggers for each tech
-    connect(UserInputService.InputBegan, function(input, processed)
-        if processed or unloaded then return end
-        if UserInputService:GetFocusedTextBox() then return end
-        for _,def in ipairs(TECH_DEFS) do
-            if inputMatchesBind(input, "Tech_"..def.key.."_Key") then
-                techRun(def)
-                return
-            end
-        end
-    end)
-
-    -- Disable colliding parts while noclipping (same as the old suite)
-    connect(RunService.PreSimulation, function()
-        if not techNoclip or unloaded then return end
-        local c = LocalPlayer.Character
-        if not c then return end
-        for _,model in pairs(workspace:GetChildren()) do
-            if model:IsA("Model") and model ~= c and model:FindFirstChildOfClass("Humanoid") then
-                for _,part in pairs(model:GetDescendants()) do
-                    if part:IsA("BasePart") and part.CanCollide then part.CanCollide = false end
-                end
-            end
-        end
-    end)
-
-    onCleanup(function()
-        techNoclip = false
-        techBusy = false
-        for _,conn in ipairs(techConns) do pcall(function() conn:Disconnect() end) end
-        table.clear(techConns)
-    end)
-
-    -- ============================================================
-
-    -- LETHAL DASH  (all settings now actually work)
-
-    -- ============================================================
-
-    local LethalBox = addGroup(MacrosTab, "Left", "Lethal Dash", "zap")
-
-    -- Using a plain table so every callback just writes into it
-
-    local LD = {
-
-        DETECT_ANIM    = "rbxassetid://12296113986",
-
-        WAIT_TIME      = 1.6,
-
-        SNAP_DURATION  = 0.38,
-
-        VELO_POWER     = 62,
-
-        LOCK_DISTANCE  = 20,
-
-        LERP_START     = 0.32,
-
-        SMOOTH_POWER   = 0.15,
-
-        PING_MS        = 0,
-
-    }
-
-    -- Read straight from the UI option at use time. Chillui's AddInput can
-
-    -- fire its callback while the box is still focused, so relying only on the
-
-    -- callback copy made the ping field look like it did nothing.
-
-    local function ldPing()
-
-        local v = tonumber(Options.LethalDash_PingDelay and Options.LethalDash_PingDelay.Value)
-
-        if v then LD.PING_MS = v end
-
-        return math.max(LD.PING_MS, 0)
-
-    end
-
-    local function ldSnap()
-
-        local v = tonumber(Options.LethalDash_SnapDuration and Options.LethalDash_SnapDuration.Value)
-
-        if v then LD.SNAP_DURATION = v / 100 end
-
-        return LD.SNAP_DURATION
-
-    end
-
-    LethalBox:AddToggle("LethalDash_Enabled",     { Text="Lethal Dash",        Default=false })
-
-    LethalBox:AddInput("LethalDash_SnapDuration",{ Text="Snap Duration (cs)", Default="38", Numeric=true, Finished=false, Placeholder="5-120", Callback=function(v) LD.SNAP_DURATION=(tonumber(v) or 38)/100 end })
-
-    LethalBox:AddInput("LethalDash_PingDelay",   { Text="Ping Delay (ms)", Default="0", Numeric=true, Finished=false, Placeholder="0-400", Callback=function(v) LD.PING_MS=tonumber(v) or 0 end })
-
-    LethalBox:AddToggle("LethalDash_CamSmooth",   { Text="Camera Smooth",     Default=false })
-
-    local lethalCam    = workspace.CurrentCamera
-
-    local lethalChar   = nil
-
-    local lethalHum    = nil
-
-    local lethalHRP    = nil
-
-    local lethalAnimConn = nil
-
-    local lethalSmooth = false
-
-    local lethalLastCF = lethalCam.CFrame
-
-    local lethalBusy   = false
-
-    connect(RunService.RenderStepped,function()
-
-        if not Toggles.LethalDash_Enabled.Value or not lethalSmooth or not Toggles.LethalDash_CamSmooth.Value then return end
-
-        lethalLastCF=lethalLastCF:Lerp(lethalCam.CFrame,LD.SMOOTH_POWER)
-
-        lethalCam.CFrame=lethalLastCF
-
-    end)
-
-    local function lethalGetTorso()
-
-        local lf=workspace:FindFirstChild("Live"); if not lf then return nil end
-
-        local best=nil; local bestD=LD.LOCK_DISTANCE
-
-        for _,v in lf:GetChildren() do
-
-            if v:IsA("Model") and v~=lethalChar then
-
-                local torso=v:FindFirstChild("UpperTorso") or v:FindFirstChild("Torso") or v:FindFirstChild("HumanoidRootPart")
-
-                local hum=v:FindFirstChildOfClass("Humanoid")
-
-                if torso and hum and hum.Health>0 then
-
-                    local d=(lethalHRP.Position-torso.Position).Magnitude
-
-                    if d<=LD.LOCK_DISTANCE and d<bestD then bestD=d; best=torso end
-
-                end
-
-            end
-
-        end
-
-        return best
-
-    end
-
-    local function lethalSetup(char)
-
-        lethalChar=char; lethalHum=char:WaitForChild("Humanoid"); lethalHRP=char:WaitForChild("HumanoidRootPart"); lethalBusy=false
-
-        if lethalAnimConn then lethalAnimConn:Disconnect() end
-
-        lethalAnimConn=lethalHum.AnimationPlayed:Connect(function(track)
-
-            if not Toggles.LethalDash_Enabled.Value then return end
-
-            if not (track.Animation and track.Animation.AnimationId==LD.DETECT_ANIM) then return end
-
-            if lethalBusy then return end
-
-            lethalBusy=true; lethalSmooth=true; lethalLastCF=lethalCam.CFrame
-
-            task.delay(2,function() lethalSmooth=false end)
-
-            local ping = ldPing()
-
-            Library:Notify("Lethal Dash ping: "..tostring(ping).."ms", 2)
-
-            task.wait(LD.WAIT_TIME + ping/1000)
-
-            if not Toggles.LethalDash_Enabled.Value then lethalBusy=false; return end
-
-            lethalHum:ChangeState(Enum.HumanoidStateType.Jumping); task.wait()
-
-            local vel=lethalHRP.AssemblyLinearVelocity
-
-            lethalHRP.AssemblyLinearVelocity=Vector3.new(vel.X, LD.VELO_POWER, vel.Z)
-
-            lethalChar:WaitForChild("Communicate"):FireServer({Dash=Enum.KeyCode.W,Key=Enum.KeyCode.Q,Goal="KeyPress"})
-
-            local target=lethalGetTorso()
-
-            if target then
-
-                task.delay(0.2+ping/1000,function()
-
-                    if not target or not target.Parent then return end
-
-                    local startT=tick(); local snapDur=ldSnap(); local conn
-
-                    conn=RunService.RenderStepped:Connect(function()
-
-                        if not Toggles.LethalDash_Enabled.Value or (tick()-startT)>=snapDur or not target or not target.Parent then
-
-                            -- restore AutoRotate cleanly
-
-                            if lethalHum and lethalHum.Parent then lethalHum.AutoRotate=true end
-
-                            conn:Disconnect(); return
-
-                        end
-
-                        if lethalHum and lethalHum.Parent then lethalHum.AutoRotate=false end
-
-                        local myPos=lethalHRP.Position; local tPos=target.Position
-
-                        local flat=Vector3.new(tPos.X,myPos.Y,tPos.Z)
-
-                        local tCF=CFrame.new(myPos,flat)
-
-                        local prog=math.clamp((tick()-startT)/snapDur,LD.LERP_START,1)
-
-                        local smooth=prog*prog*(3-2*prog)
-
-                        lethalHRP.CFrame=lethalHRP.CFrame:Lerp(tCF,smooth)
-
-                    end)
-
-                end)
-
-            end
-
-            lethalBusy=false
-
-        end)
-
-    end
-
-    if LocalPlayer.Character then lethalSetup(LocalPlayer.Character) end
-
-    connect(LocalPlayer.CharacterAdded, lethalSetup)
-
-    -- ============================================================
-
-    -- BACKDASH MACROS  (FIX: waitMs was missing — now defined above)
-
-    -- ============================================================
-
-    local TechBox = addGroup(MacrosTab, "Right", "Tech Macros", "keyboard")
-
-    TechBox:AddLabel({ Text="Keybinds for these are in the Home tab.", DoesWrap=true })
-
-    local function addMacro(id, label, fn)
-
-        local busy = false
-
-        TechBox:AddToggle("Macro_"..id.."_Enabled", { Text=label, Default=false })
-
-        connect(UserInputService.InputBegan, function(input, processed)
-
-            if processed or busy then return end
-
-            if not Toggles["Macro_"..id.."_Enabled"].Value then return end
-
-            if inputMatchesBind(input, "Macro_"..id.."_Key") then
-
-                busy=true
-
-                task.spawn(function()
-
-                    local ok,err=pcall(fn)
-
-                    if not ok then warn("[Macro "..label.."]",err) end
-
-                    busy=false
-
-                end)
-
-            end
-
-        end)
-
-    end
-
-    -- Backdash 1–4
-
-    -- Hold S while pressing Q so the dash goes backward, then click to cancel into the move.
-
-    -- S is released right after the cancel click so movement returns to normal immediately.
-
-    local NUMBER_KEYS={Enum.KeyCode.One,Enum.KeyCode.Two,Enum.KeyCode.Three,Enum.KeyCode.Four}
-
-    for i=1,4 do
-
-        local nk=NUMBER_KEYS[i]
-
-        addMacro("Backdash"..i,"Backdash "..i,function()
-
-            fireKey(nk)                   -- equip the move
-
-            waitMs(25)                    -- brief settle
-
-            keyDown(Enum.KeyCode.S)       -- hold S → dash will go backward
-
-            waitMs(6)
-
-            fireKey(Enum.KeyCode.Q)       -- Q dash (now travels backward because S is held)
-
-            waitMs(16)                    -- let the backdash travel
-
-            clickMouse()                  -- cancel dash into the move
-
-            keyUp(Enum.KeyCode.S)         -- release S immediately after cancel
-
-            waitMs(20)
-
-            fireKey(nk)                   -- re-equip
-
-        end)
-
-    end
-
-    -- ============================================================
-
-    -- MOVE LOCK-ON
-
-    -- One move selector + Lock / Predict toggles (cleaned up UI).
-
-    -- Bracket color always matches Lock-On settings color.
-
-    -- Aim prediction leads the target by their current velocity.
-
-    -- ============================================================
-
-    local MoveLockBox = addGroup(MacrosTab, "Right", "Move Lock-On", "crosshair")
-
-    MoveLockBox:AddInput("MoveLock_Range",  { Text="Lock Range (st)", Default="120", Numeric=true, Finished=false, Placeholder="10-5000" })
-
-    MoveLockBox:AddInput("MoveLock_Smooth", { Text="Camera Smoothing (%)", Default="60", Numeric=true, Finished=false, Placeholder="1-100" })
-
-    -- MOVE LIST — sorted by character
-
-    -- Each entry: id, label, anims table, optional special tag
-
-    local MOVE_LIST = {
-
-        -- GENOS
-
-        { id="MoveLock_GenosBlitz",      label="[Genos] Blitz Shot",             anims={"rbxassetid://12618271998"} },
-
-        { id="MoveLock_ThunderKick",     label="[Genos] Thunder Kick",            anims={"rbxassetid://14721837245"} },
-
-        { id="MoveLock_FlamewaveCannon", label="[Genos] Flamewave Cannon",        anims={"rbxassetid://13083332742"} },
-
-        { id="MoveLock_JetDive",         label="[Genos] Jet Dive",                anims={"rbxassetid://12684390285"} },
-
-        -- ATOMIC SAMURAI
-
-        { id="MoveLock_SunriseAtomic",   label="[Atomic] Sunrise",                anims={"rbxassetid://16062410809"} },
-
-        { id="MoveLock_SolarCleave",     label="[Atomic] Solar Cleave",           anims={"rbxassetid://15676072469"} },
-
-        -- SONIC
-
-        { id="MoveLock_ExplosiveShuri",  label="[Sonic] Explosive Shuriken",      anims={"rbxassetid://13501296372","rbxassetid://13556985475"} },
-
-        { id="MoveLock_TwinbladeRush",   label="[Sonic] Twinblade Rush",          anims={"rbxassetid://13632347366"} },
-
-        { id="MoveLock_StraightOn",      label="[Sonic] Straight On",             anims={"rbxassetid://13643152947","rbxassetid://13634395775","rbxassetid://13639700348"} },
-
-        { id="MoveLock_Carnage",         label="[Sonic] Carnage",                 anims={"rbxassetid://13723174078"} },
-
-        -- METAL BAT
-
-        { id="MoveLock_StrengthDiff",    label="[Metal Bat] Strength Difference", anims={"rbxassetid://14900168720"} },
-
-        -- TATSUMAKI
-
-        { id="MoveLock_SkySnatcher",     label="[Tatsumaki] Sky Snatcher",        anims={"rbxassetid://17860467628"} },
-
-        -- MONSTER FORM
-
-        { id="MoveLock_HammerHeel",      label="[Monster] Hammer Heel",           anims={"rbxassetid://135289891173395"} },
-
-        { id="MoveLock_HuntersMark",     label="[Monster] Hunter's Mark",         anims={"rbxassetid://85025226664507"} },
-
-        { id="MoveLock_DoomDive",        label="[Monster] Doom Dive",             anims={"rbxassetid://102989537449083"} },
-
-        { id="MoveLock_CrowdBuster",     label="[Monster] Crowd Buster",          anims={"rbxassetid://131820095363270"} },
-
-        { id="MoveLock_SkyRippingFist",  label="[Monster] Sky Ripping Fist",      anims={"rbxassetid://136465810903839"} },
-
-        -- COSMIC FORM
-
-        { id="MoveLock_NuclearFission",  label="[Cosmic] Nuclear Fission",        anims={"rbxassetid://79527508933159"} },
-
-        -- MARTIAL ARTIST
-
-
-        { id="MoveLock_VanishingKick",   label="[Martial] Vanishing Kick",        anims={"rbxassetid://17838006839"} },
-
-    }
-
-    -- Multi-select: any number of moves can lock, and each move has its own
-
-    -- entry in the prediction set (so prediction is per move, not global).
-
-    local moveNames = {}
-
-    local ANIM_TO_MOVE = {}
-
-    for _, move in MOVE_LIST do
-
-        moveNames[#moveNames+1] = move.label
-
-        for _, animId in move.anims do
-
-            ANIM_TO_MOVE[animId] = { id=move.id, label=move.label, special=move.special }
-
-        end
-
-    end
-
-    local function moveSetContains(optionName, label)
-
-        local opt = Options[optionName]
-
-        local v = opt and opt.Value
-
-        if type(v) ~= "table" then return false end
-
-        return v[label] == true
-
-    end
-
-    MoveLockBox:AddToggle("MoveLock_Enabled", { Text="Move Lock-On", Default=false })
-
-    MoveLockBox:AddDropdown("MoveLock_Moves", { Values=moveNames, Multi=true, Text="Lock-On Moves" })
-
-    MoveLockBox:AddDropdown("MoveLock_PredictMoves", { Values=moveNames, Multi=true, Text="Aim Prediction (per move)" })
-
-    MoveLockBox:AddInput("MoveLock_PredictStrength",{ Text="Prediction Strength (%)", Default="100", Numeric=true, Finished=false, Placeholder="0-200" })
-
-    MoveLockBox:AddLabel({ Text="Pick as many lock-on moves as you want. Aim Prediction leads moving targets; leave the Aim Prediction list empty to predict every locked move. Bracket color follows the Combat tab Lock-On color.", DoesWrap=true })
-
-    -- bracket color always from lock-on settings
-
-    local function getBracketColor()
-
-        return (Options.LockOn_BracketColor and Options.LockOn_BracketColor.Value) or Color3.fromRGB(255,255,255)
-
-    end
-
-    local activeBracket = nil
-
-    local function removeMoveBracket()
-
-        if activeBracket then activeBracket:Destroy(); activeBracket=nil end
-
-    end
-
-    local function showMoveBracket(torso)
-
-        removeMoveBracket()
-
-        if not torso or not torso.Parent then return end
-
-        local col = getBracketColor()
-
-        local bb = Instance.new("BillboardGui")
-
-        bb.Name="MoveLockBracket"; bb.Size=UDim2.fromOffset(140,140); bb.AlwaysOnTop=true; bb.Adornee=torso; bb.Parent=torso
-
-        local c = Instance.new("Frame",bb); c.Size=UDim2.fromScale(1,1); c.BackgroundTransparency=1
-
-        local function corner(xs,xo,ys,yo)
-
-            local h=Instance.new("Frame",c); h.Size=UDim2.fromOffset(22,3); h.Position=UDim2.new(xs,xo,ys,yo); h.BackgroundColor3=col; h.BorderSizePixel=0
-
-            local v=Instance.new("Frame",c); v.Size=UDim2.fromOffset(3,22); v.Position=UDim2.new(xs,xo,ys,yo); v.BackgroundColor3=col; v.BorderSizePixel=0
-
-        end
-
-        corner(0,0,0,0); corner(1,-22,0,0); corner(0,0,1,-22); corner(1,-22,1,-22)
-
-        local lbl=Instance.new("TextLabel",c); lbl.Size=UDim2.fromScale(1,1); lbl.BackgroundTransparency=1
-
-        lbl.TextColor3=col; lbl.TextStrokeTransparency=0; lbl.Font=Enum.Font.GothamBold; lbl.TextSize=11; lbl.Text="LOCKED"
-
-        activeBracket=bb
-
-    end
-
-    -- find nearest alive torso within range
-
-    local function moveLockFindTarget()
-
-        local myRoot=getRoot(); if not myRoot then return nil end
-
-        local range=tonumber(Options.MoveLock_Range.Value) or 120
-
-        local best,bestDist=nil,range
-
-        for _,plr in Players:GetPlayers() do
-
-            if plr~=LocalPlayer then
-
-                local char=plr.Character
-
-                local torso=char and (char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso") or char:FindFirstChild("HumanoidRootPart"))
-
-                local hum=char and char:FindFirstChildOfClass("Humanoid")
-
-                if torso and hum and hum.Health>0 then
-
-                    local d=(torso.Position-myRoot.Position).Magnitude
-
-                    if d<bestDist then bestDist=d; best=torso end
-
-                end
-
-            end
-
-        end
-
-        return best
-
-    end
-
-    -- aim prediction: lead the target along the direction they are moving
-
-    local function predictedPos(torso, usePred)
-
-        if not torso or not torso.Parent then return nil end
-
-        if not usePred then return torso.Position end
-
-        local strength=(tonumber(Options.MoveLock_PredictStrength and Options.MoveLock_PredictStrength.Value) or 100)/100
-
-        if strength<=0 then return torso.Position end
-
-        local leadTime=0.4*strength
-
-        local vel=torso.AssemblyLinearVelocity
-
-        local flat=Vector3.new(vel.X,0,vel.Z)
-
-        local hum=torso.Parent:FindFirstChildOfClass("Humanoid")
-
-        -- replicated velocity is noisy and often ~0 on idle players, so fall back
-
-        -- to their walk intent (MoveDirection * WalkSpeed)
-
-        if flat.Magnitude<4 and hum then
-
-            local md=hum.MoveDirection
-
-            flat=Vector3.new(md.X,0,md.Z)*hum.WalkSpeed
-
-        end
-
-        if flat.Magnitude<4 then return torso.Position end
-
-        if flat.Magnitude>70 then flat=flat.Unit*70 end
-
-        local offset=flat*leadTime
-
-        if offset.Magnitude>30 then offset=offset.Unit*30 end
-
-        return torso.Position+offset
-
-    end
-
-    -- core lock loop for a single track
-
-    local function moveLockForTrack(track, moveEntry)
-
-        if not Toggles.MoveLock_Enabled or not Toggles.MoveLock_Enabled.Value then return end
-
-        if not moveSetContains("MoveLock_Moves", moveEntry.label) then return end
-
-        local target = moveLockFindTarget()
-
-        if not target then return end
-
-        showMoveBracket(target)
-
-        local cam = workspace.CurrentCamera
-
-        local conn
-
-        conn = RunService.RenderStepped:Connect(function(dt)
-
-            if not track.IsPlaying or not target or not target.Parent
-
-                or not Toggles.MoveLock_Enabled.Value
-
-                or not moveSetContains("MoveLock_Moves", moveEntry.label) then
-
-                conn:Disconnect(); removeMoveBracket(); return
-
-            end
-
-            local myRoot=getRoot(); local myHum=getHumanoid()
-
-            if not myRoot or not cam then conn:Disconnect(); removeMoveBracket(); return end
-
-            -- prediction is per move, but an empty Aim Prediction list means
-
-            -- "predict every locked move" so it works out of the box
-
-            local predSel=Options.MoveLock_PredictMoves and Options.MoveLock_PredictMoves.Value
-
-            local usePred=true
-
-            if type(predSel)=="table" then
-
-                local any=false
-
-                for _,sel in predSel do if sel==true then any=true; break end end
-
-                usePred=(not any) or predSel[moveEntry.label]==true
-
-            end
-
-            local pos = predictedPos(target, usePred)
-
-            if not pos then conn:Disconnect(); removeMoveBracket(); return end
-
-            local snapPower=(tonumber(Options.MoveLock_Smooth.Value) or 60)/100
-
-            local lookPos=Vector3.new(pos.X, pos.Y+0.5, pos.Z)
-
-            cam.CFrame=cam.CFrame:Lerp(CFrame.lookAt(cam.CFrame.Position,lookPos), math.clamp(dt*(snapPower*20),0.04,1))
-
-            if myHum and not isRagdolled(myHum) then
-
-                local flat=Vector3.new(pos.X,myRoot.Position.Y,pos.Z)
-
-                if (flat-myRoot.Position).Magnitude>0.5 then
-
-                    myRoot.CFrame=CFrame.new(myRoot.Position,flat)
-
-                end
-
-            end
-
-            -- sync bracket color live
-
-            if activeBracket then
-
-                local col=getBracketColor()
-
-                for _,f in activeBracket:GetDescendants() do
-
-                    if f:IsA("Frame") then f.BackgroundColor3=col end
-
-                    if f:IsA("TextLabel") then f.TextColor3=col end
-
-                end
-
-            end
-
-        end)
-
-        track.Ended:Once(function() pcall(function() conn:Disconnect() end); removeMoveBracket() end)
-
-    end
-
-    -- hook animator
-
-    local function setupMoveLockChar(char)
-
-        if not char then return end
-
-        local hum=char:WaitForChild("Humanoid",10)
-
-        local animator=hum and hum:WaitForChild("Animator",10)
-
-        if not animator then return end
-
-        animator.AnimationPlayed:Connect(function(track)
-
-            if not track or not track.Animation then return end
-
-            local moveEntry=ANIM_TO_MOVE[track.Animation.AnimationId]
-
-            if not moveEntry then return end
-
-            if Toggles.MoveLock_Enabled and Toggles.MoveLock_Enabled.Value
-
-                and moveSetContains("MoveLock_Moves", moveEntry.label) then
-
-                moveLockForTrack(track, moveEntry)
-
-            end
-
-        end)
-
-    end
-
-    if LocalPlayer.Character then task.spawn(setupMoveLockChar, LocalPlayer.Character) end
-
-    connect(LocalPlayer.CharacterAdded, function(char) task.spawn(setupMoveLockChar, char) end)
-
-    -- ============================================================
-
-    -- INSTANT TWISTED  (keybind tech — pattern decoded from live capture)
-
-    -- 3 left clicks -> hold S -> Q dash -> fast camera twist (+80 / -140 / +50)
-
-    -- Never runs on its own: only fires when the Home-tab keybind is pressed.
-
-    -- ============================================================
-
-    local ITBox = addGroup(MacrosTab, "Left", "Instant Twisted", "tornado")
-
-    -- BindToRenderStep returns NOTHING (no connection object to :Disconnect()).
-    -- The ONLY way to stop it is UnbindFromRenderStep with the exact name.
-    -- We track active state ourselves and always unbind by name.
-    local itBusy = false
-    local itSpinActive = false
-    local IT_BIND_NAME = "ChillInstantTwisted"
-
-    ITBox:AddToggle("InstantTwisted_Enabled", { Text="Instant Twisted (keybind)", Default=false, Callback=function(v)
-        if not v then
-            pcall(function() RunService:UnbindFromRenderStep(IT_BIND_NAME) end)
-            itSpinActive = false
-            itBusy = false
-        end
-    end })
-
-    ITBox:AddToggle("InstantTwisted_DoCombo", { Text="Open With 3 Clicks", Default=true })
-
-    ITBox:AddInput("InstantTwisted_ClickGap", { Text="Click Gap (ms)", Default="550", Numeric=true, Finished=false, Placeholder="100-1200" })
-
-    ITBox:AddInput("InstantTwisted_SHold", { Text="S Hold Before Q (ms)", Default="350", Numeric=true, Finished=false, Placeholder="0-1000" })
-
-    ITBox:AddInput("InstantTwisted_SReleaseGap", { Text="Gap After S Release (ms)", Default="20", Numeric=true, Finished=false, Placeholder="0-200" })
-
-    ITBox:AddInput("InstantTwisted_PingDelay", { Text="Ping Delay (ms)", Default="20", Numeric=true, Finished=false, Placeholder="0-2000" })
-
-    ITBox:AddInput("InstantTwisted_DashHold", { Text="Q Hold (ms)", Default="150", Numeric=true, Finished=false, Placeholder="30-600" })
-
-    ITBox:AddInput("InstantTwisted_Flick1Angle", { Text="Flick 1 Angle (deg)", Default="78", Numeric=true, Finished=false, Placeholder="-720-720" })
-
-    ITBox:AddInput("InstantTwisted_Flick1Time", { Text="Flick 1 Time (ms)", Default="100", Numeric=true, Finished=false, Placeholder="16-1000" })
-
-    ITBox:AddInput("InstantTwisted_Flick2Angle", { Text="Flick 2 Angle (deg)", Default="-148", Numeric=true, Finished=false, Placeholder="-720-720" })
-
-    ITBox:AddInput("InstantTwisted_Flick2Time", { Text="Flick 2 Time (ms)", Default="100", Numeric=true, Finished=false, Placeholder="16-1000" })
-
-    ITBox:AddInput("InstantTwisted_Flick3Angle", { Text="Flick 3 Angle (deg)", Default="40", Numeric=true, Finished=false, Placeholder="-720-720" })
-
-    ITBox:AddInput("InstantTwisted_Flick3Time", { Text="Flick 3 Time (ms)", Default="60", Numeric=true, Finished=false, Placeholder="16-1000" })
-
-    ITBox:AddInput("InstantTwisted_FlickGap", { Text="Gap Between Flicks (ms)", Default="0", Numeric=true, Finished=false, Placeholder="0-500" })
-
-    ITBox:AddToggle("InstantTwisted_RestoreYaw", { Text="Return Camera To Start Yaw", Default=false })
-
-    ITBox:AddLabel({ Text="Angles captured live from 7 reps: +78deg / -148deg / +40deg. Flicks run DURING the dash. Keybind is in the Home tab (default B).", DoesWrap=true })
-
-    local function itNum(name, default)
-
-        local o = Options[name]
-
-        return tonumber(o and o.Value) or default
-
-    end
-
-    local function itStopSpin()
-
-        if itSpinActive then
-
-            pcall(function() RunService:UnbindFromRenderStep(IT_BIND_NAME) end)
-
-            itSpinActive = false
-
-        end
-
-    end
-
-    -- Blocking camera twist. The game rebuilds the camera CFrame from the mouse
-
-    -- every frame, so adding incremental rotations gets wiped instantly. Instead
-
-    -- we hold an absolute start yaw and force that yaw back every frame at
-
-    -- Camera+3 priority until the flick is finished.
-
-    local function itFlick(angleDeg, timeMs)
-
-        angleDeg = tonumber(angleDeg) or 0
-
-        if angleDeg == 0 then return end
-
-        local cam0 = workspace.CurrentCamera
-
-        if not cam0 then return end
-
-        local p0, y0, r0 = cam0.CFrame:ToEulerAnglesYXZ()
-
-        local span = math.rad(angleDeg)
-
-        local dur = math.max(tonumber(timeMs) or 100, 16) / 1000
-
-        local elapsed = 0
-
-        local finished = false
-
-        -- HARD FAILSAFE: no matter what happens, this bind removes itself after
-        -- at most (duration + 0.35s). It can NEVER pin the camera permanently.
-        local deadline = os.clock() + dur + 0.35
-
-        itStopSpin()
-
-        itSpinActive = true
-
-        local okBind, bindErr = pcall(function()
-
-            RunService:BindToRenderStep(IT_BIND_NAME, Enum.RenderPriority.Camera.Value + 3, function(dt)
-
-                local c = workspace.CurrentCamera
-
-                local stop = unloaded or not c or os.clock() > deadline
-
-                if not stop then
-                    elapsed += dt
-                    local a = math.clamp(elapsed / dur, 0, 1)
-
-                    -- smoothstep so the twist feels like a fast snap, not a linear crawl
-                    local e = a * a * (3 - 2 * a)
-
-                    pcall(function()
-                        c.CFrame = CFrame.fromEulerAnglesYXZ(p0, y0 + span * e, r0) + c.CFrame.Position
-                    end)
-
-                    if a >= 1 then stop = true end
-                end
-
-                if stop then
-                    finished = true
-                    -- SELF-UNBIND: even if the calling coroutine is killed or the
-                    -- script is re-executed, this bind can never lock the camera.
-                    pcall(function() RunService:UnbindFromRenderStep(IT_BIND_NAME) end)
-                    itSpinActive = false
-                end
-
-            end)
-
-        end)
-
-        if not okBind then
-            itSpinActive = false
-            warn("[Chillhub][InstantTwisted] bind failed: "..tostring(bindErr))
-            return
-        end
-
-        local guard = os.clock() + dur + 1
-
-        while not finished and os.clock() < guard and not unloaded do
-
-            RunService.Heartbeat:Wait()
-
-        end
-
-        -- ALWAYS unbind by name — this is the only thing that actually works.
-        pcall(function() RunService:UnbindFromRenderStep(IT_BIND_NAME) end)
-        itSpinActive = false
-
-    end
-
-    local function itRunFlicks()
-
-        local gap = math.max(itNum("InstantTwisted_FlickGap", 0), 0) / 1000
-
-        itFlick(itNum("InstantTwisted_Flick1Angle", 78), itNum("InstantTwisted_Flick1Time", 100))
-
-        if gap > 0 then task.wait(gap) end
-
-        itFlick(itNum("InstantTwisted_Flick2Angle", -148), itNum("InstantTwisted_Flick2Time", 100))
-
-        if gap > 0 then task.wait(gap) end
-
-        itFlick(itNum("InstantTwisted_Flick3Angle", 40), itNum("InstantTwisted_Flick3Time", 60))
-
-    end
-
-    local function itRun()
-
-        if itBusy then return end
-
-        if not Toggles.InstantTwisted_Enabled or not Toggles.InstantTwisted_Enabled.Value then return end
-
-        local hum = getHumanoid()
-
-        if not hum or hum.Health <= 0 or isRagdolled(hum) then return end
-
-        itBusy = true
-
-        task.spawn(function()
-
-            local startCF = workspace.CurrentCamera and workspace.CurrentCamera.CFrame or nil
-
-            local ok, err = pcall(function()
-
-                itStopSpin()
-
-                if Toggles.InstantTwisted_DoCombo and Toggles.InstantTwisted_DoCombo.Value then
-
-                    local clickGap = math.max(itNum("InstantTwisted_ClickGap", 550), 50) / 1000
-
-                    for _ = 1, 3 do
-
-                        clickMouse()
-
-                        task.wait(clickGap)
-
-                    end
-
-                end
-
-                keyDown(Enum.KeyCode.S)
-
-                task.wait(math.max(itNum("InstantTwisted_SHold", 350), 0) / 1000)
-
-                keyUp(Enum.KeyCode.S)
-
-                task.wait(math.max(itNum("InstantTwisted_SReleaseGap", 20), 0) / 1000)
-
-                local ping = math.max(itNum("InstantTwisted_PingDelay", 20), 0) / 1000
-
-                if ping > 0 then task.wait(ping) end
-
-                keyDown(Enum.KeyCode.Q)
-
-                -- The twist must happen DURING the dash, not after it. In the
-                -- capture the first flick starts 20-70ms after Q goes down.
-                -- Run flicks concurrently so the camera is already turning
-                -- while the dash is still active — otherwise you ram straight
-                -- into the player before the camera ever moves.
-                local flicksDone = false
-
-                task.spawn(function()
-
-                    pcall(itRunFlicks)
-
-                    flicksDone = true
-
-                end)
-
-                task.wait(math.max(itNum("InstantTwisted_DashHold", 150), 30) / 1000)
-
-                keyUp(Enum.KeyCode.Q)
-
-                -- wait for the flicks to finish before doing anything else
-                local fwait = os.clock() + 2
-                while not flicksDone and os.clock() < fwait and not unloaded do
-
-                    task.wait()
-
-                end
-
-                task.wait(0.05)
-
-                if Toggles.InstantTwisted_RestoreYaw and Toggles.InstantTwisted_RestoreYaw.Value and startCF then
-
-                    local cam = workspace.CurrentCamera
-
-                    if cam then
-
-                        local p, _, r = cam.CFrame:ToEulerAnglesYXZ()
-
-                        local _, sy = startCF:ToEulerAnglesYXZ()
-
-                        cam.CFrame = CFrame.fromEulerAnglesYXZ(p, sy, r) + cam.CFrame.Position
-
-                    end
-
-                end
-
-            end)
-
-            if not ok then warn("[Chillhub][InstantTwisted] "..tostring(err)) end
-
-            itStopSpin()
-
-            keyUp(Enum.KeyCode.S)
-
-            keyUp(Enum.KeyCode.Q)
-
-            itBusy = false
-
-        end)
-
-    end
-
-    ITBox:AddButton({ Text="Test Flicks Only", Func=function()
-
-        if itBusy then return end
-
-        itBusy = true
-
-        task.spawn(function()
-
-            pcall(itRunFlicks)
-
-            itStopSpin()
-
-            itBusy = false
-
-        end)
-
-    end })
-
-    connect(UserInputService.InputBegan, function(input, processed)
-
-        if processed or UserInputService:GetFocusedTextBox() then return end
-
-        if inputMatchesBind(input, "InstantTwisted_Key") then itRun() end
-
-    end)
-
-    onCleanup(function()
-        pcall(function() RunService:UnbindFromRenderStep(IT_BIND_NAME) end)
-        itSpinActive = false
-        itBusy = false
-        keyUp(Enum.KeyCode.S)
-        keyUp(Enum.KeyCode.Q)
-    end)
-
-end
-
-------------------------------------------------------------
-
 -- PLAYER TAB
 
 ------------------------------------------------------------
@@ -3692,240 +4019,146 @@ do
 
    local InvisBox = addGroup(PlayerTab,"Right","Invisibility","eye-off")
 
-   -- TRUE INVISIBILITY - animation displacement exploit (ported from Project Eternal)
-   -- Freezes "Nuclear Hit" at the frame that throws the visual body thousands of
-   -- studs away from the root. The hitbox stays put, so you can still attack while
-   -- opponents see nothing where you are standing. Local body parts are held at
-   -- 0.5 transparency so you can still see yourself while it is active.
-   -- IMPORTANT: the animation must be preloaded or the frozen track has Length 0
-   -- and does nothing (this is why it can look broken on first run).
-   -- Live-tested: one frozen track gives ~3,769 studs; 8 tracks / 2e9 weight add nothing.
-   local TRUE_INVIS_ANIM_ID = "rbxassetid://71181015443030"
-   local TRUE_INVIS_FRAME   = 13.45
-   local trueInvisOn        = false
-   local trueInvisAnim      = nil
-   local trueInvisTrack     = nil
-   local trueInvisChar      = nil
-   local trueInvisSavedCF   = nil
-   local trueInvisCamSubject= nil
-   local trueInvisLtmConns  = {}
-   local trueInvisHealthConn= nil
-   local trueInvisDescConn  = nil
-   local trueInvisWatchConn = nil
-   local trueInvisRenderConn= nil
-   local trueInvisMarker    = nil
-   local trueInvisHL        = nil
+   local Invis = {
+      track = nil,
+      animHumanoid = nil,
+   }
+   local invisEnabled = false
+   local invisBusy = false
+   local invisConn = nil
+   local invisTrans = {}
 
-   local function trueInvisApplyPart(d)
-      if trueInvisOn and d:IsA("BasePart") and d.Name ~= "HumanoidRootPart"
-         and d.Name ~= "ChillInvisMarker" and d.Transparency ~= 1
-          and not d.Name:lower():find("hitbox") then
-         pcall(function() d.LocalTransparencyModifier = 0.5 end)
-         local conn = d:GetPropertyChangedSignal("LocalTransparencyModifier"):Connect(function()
-            if trueInvisOn and d.Parent and d.LocalTransparencyModifier ~= 0.5 then
-               d.LocalTransparencyModifier = 0.5
-            end
-         end)
-         trueInvisLtmConns[#trueInvisLtmConns+1] = conn
-      end
-   end
-
-   -- Local-only marker for your real hitbox. The game's own Highlight follows the
-   -- displaced body and its outline is transparent locally, so nothing marks your
-   -- actual position. Client-created instances do not replicate to other players.
-   local function trueInvisEnsureMarker(c)
-      if not trueInvisMarker or trueInvisMarker.Parent == nil then
-         local m = Instance.new("Part")
-         m.Name = "ChillInvisMarker"
-         m.Size = Vector3.new(2.2, 2.2, 1.2)
-         m.Transparency = 0.72
-         m.Color = Color3.fromRGB(90, 240, 255)
-         m.Material = Enum.Material.Neon
-         m.CanCollide = false
-         m.CastShadow = false
-         -- Keep it out of the character so game animation/dash code cannot
-         -- move it. Workspace parenting still stays local-only to this client.
-         m.Parent = workspace
-         -- Ignore stale transparency hooks from older loaded instances so the
-         -- local marker stays solid even if the script was re-executed.
-         if typeof(getconnections) == "function" then
-            for _,conn in ipairs(getconnections(m:GetPropertyChangedSignal("LocalTransparencyModifier"))) do
-               pcall(function() conn:Disconnect() end)
-            end
-         end
-         m.LocalTransparencyModifier = 0
-         trueInvisMarker = m
-      end
-      if not trueInvisHL or trueInvisHL.Parent == nil then
-         local hl = Instance.new("Highlight")
-         hl.Name = "ChillInvisMarkerHL"
-         hl.Adornee = trueInvisMarker
-         hl.FillTransparency = 1
-         hl.OutlineTransparency = 0
-         hl.OutlineColor = Color3.fromRGB(255, 255, 255)
-         hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-         hl.Parent = workspace
-         trueInvisHL = hl
-      end
-   end
-
-   -- Dashes and other moves make the game stop every animation track, including
-   -- the frozen one. Re-assert the track, camera lock and marker continuously.
-   local function trueInvisWatch()
-      if not trueInvisOn then return end
-      local c = trueInvisChar
-      if not c or LocalPlayer.Character ~= c then return end
-      local hum = c:FindFirstChildOfClass("Humanoid")
-      local root = c:FindFirstChild("HumanoidRootPart")
-      if not hum or not root then return end
-
-      if c:GetAttribute("NoHeadLerp") ~= true then
-         pcall(function() c:SetAttribute("NoHeadLerp", true) end)
-      end
-
-      local tr = trueInvisTrack
-      if tr then
-         if not tr.IsPlaying then
-            pcall(function()
-               tr:Play()
-               tr:AdjustSpeed(0)
-               tr.TimePosition = TRUE_INVIS_FRAME
-            end)
-         else
-            if tr.Speed ~= 0 then pcall(function() tr:AdjustSpeed(0) end) end
-            if math.abs(tr.TimePosition - TRUE_INVIS_FRAME) > 0.01 then
-               pcall(function() tr.TimePosition = TRUE_INVIS_FRAME end)
-            end
-         end
-      end
-
-      trueInvisEnsureMarker(c)
-      if trueInvisMarker and trueInvisMarker.Parent then
+   local function stopAnim()
+      if Invis.track then
          pcall(function()
-            trueInvisMarker.CFrame = root.CFrame
-            if trueInvisMarker.LocalTransparencyModifier ~= 0 then
-               trueInvisMarker.LocalTransparencyModifier = 0
-            end
+            if Invis.track.IsPlaying then Invis.track:Stop() end
+            Invis.track:Destroy()
          end)
-         if trueInvisHL and trueInvisHL.Parent and trueInvisHL.Adornee ~= trueInvisMarker then
-            trueInvisHL.Adornee = trueInvisMarker
+         Invis.track = nil
+      end
+      Invis.animHumanoid = nil
+   end
+
+   local function invisRestoreTransparency()
+      for part, old in pairs(invisTrans) do
+         if part and part.Parent then
+            pcall(function() part.Transparency = old end)
          end
+      end
+      table.clear(invisTrans)
+   end
+
+   local function invisApplyTransparency(char)
+      local root = char and char:FindFirstChild("HumanoidRootPart")
+      local trackedParts = {}
+      for _, part in pairs(char:GetDescendants()) do
+         if part:IsA('BasePart') and part ~= root and part.Transparency ~= 1
+            and not part.Name:lower():find('hitbox') then
+            table.insert(trackedParts, part)
+         end
+      end
+
+      for _, part in ipairs(trackedParts) do
+         if invisTrans[part] == nil then
+            invisTrans[part] = part.Transparency
+         end
+         part.Transparency = 0.5
       end
    end
 
    local function trueInvisStop()
-      trueInvisOn = false
-      if trueInvisWatchConn then pcall(function() trueInvisWatchConn:Disconnect() end); trueInvisWatchConn=nil end
-      if trueInvisRenderConn then pcall(function() trueInvisRenderConn:Disconnect() end); trueInvisRenderConn=nil end
-      if trueInvisMarker then pcall(function() trueInvisMarker:Destroy() end); trueInvisMarker=nil end
-      if trueInvisHL then pcall(function() trueInvisHL:Destroy() end); trueInvisHL=nil end
-      if trueInvisHealthConn then pcall(function() trueInvisHealthConn:Disconnect() end); trueInvisHealthConn=nil end
-      if trueInvisDescConn then pcall(function() trueInvisDescConn:Disconnect() end); trueInvisDescConn=nil end
-      for _,conn in ipairs(trueInvisLtmConns) do pcall(function() conn:Disconnect() end) end
-      table.clear(trueInvisLtmConns)
-      if trueInvisTrack then
-         pcall(function()
-            if trueInvisTrack.IsPlaying then trueInvisTrack:Stop() end
-            trueInvisTrack:Destroy()
-         end)
-         trueInvisTrack=nil
+      invisEnabled = false
+      invisBusy = false
+      if invisConn then
+         pcall(function() invisConn:Disconnect() end)
+         invisConn = nil
       end
-      if trueInvisAnim then pcall(function() trueInvisAnim:Destroy() end); trueInvisAnim=nil end
-
-      local c = trueInvisChar or LocalPlayer.Character
-      if c then
-         if trueInvisSavedCF and LocalPlayer.Character == c then
-            local root = c:FindFirstChild("HumanoidRootPart")
-            if root then pcall(function() root.CFrame = trueInvisSavedCF end) end
-         end
-         for _,d in ipairs(c:GetDescendants()) do
-            if d:IsA("BasePart") and d.Name ~= "HumanoidRootPart" then
-               pcall(function() d.LocalTransparencyModifier = 0 end)
-            end
-         end
-         pcall(function() c:SetAttribute("NoHeadLerp", false) end)
+      stopAnim()
+      invisRestoreTransparency()
+      local char = LocalPlayer.Character
+      if char then
+         pcall(function() char:SetAttribute("NoHeadLerp", false) end)
       end
-      if trueInvisCamSubject then
-         pcall(function() workspace.CurrentCamera.CameraSubject = trueInvisCamSubject end)
-      end
-      trueInvisChar = nil
-      trueInvisSavedCF = nil
-      trueInvisCamSubject = nil
    end
 
    local function trueInvisStart()
-      if trueInvisOn then return end
-      local c = LocalPlayer.Character
-      local hum = c and c:FindFirstChildOfClass("Humanoid")
-      local root = c and c:FindFirstChild("HumanoidRootPart")
-      local animator = hum and hum:FindFirstChildOfClass("Animator")
-      if not animator or not root then return end
+      if invisEnabled then return end
+      invisEnabled = true
+      invisBusy = false
 
-      -- trueInvisSavedCF stays nil; restoring it after a dash would teleport you back.
-      trueInvisCamSubject = workspace.CurrentCamera and workspace.CurrentCamera.CameraSubject or nil
+      if invisConn then
+         pcall(function() invisConn:Disconnect() end)
+         invisConn = nil
+      end
 
-      -- Critical: this game lerps the camera toward the animation-displaced head.
-      -- Lock it BEFORE the animation starts or the screen swings thousands of studs
-      -- away from the hitbox. PE uses the same attribute for its desync camera.
-      pcall(function() c:SetAttribute("NoHeadLerp", true) end)
-
-      local anim = Instance.new("Animation")
-      anim.AnimationId = TRUE_INVIS_ANIM_ID
-      pcall(function() game:GetService("ContentProvider"):PreloadAsync({anim}) end)
-      trueInvisAnim = anim
-
-      local ok,tr = pcall(function() return animator:LoadAnimation(anim) end)
-      if not ok or not tr then trueInvisStop(); return end
-      tr.Priority = Enum.AnimationPriority.Action4
-      tr:Play()
-      tr:AdjustSpeed(0)
-      tr.TimePosition = TRUE_INVIS_FRAME
-      trueInvisTrack = tr
-      trueInvisChar = c
-      trueInvisOn = true
-      trueInvisEnsureMarker(c)
-      trueInvisWatchConn = connect(RunService.Heartbeat, trueInvisWatch)
-      -- Render-step reassert closes the one-frame gap where a dash can clear
-      -- NoHeadLerp before Heartbeat runs, which used to swing the camera away.
-      trueInvisRenderConn = connect(RunService.RenderStepped, function()
-         if not trueInvisOn then return end
-         local cc = trueInvisChar
-         if not cc or LocalPlayer.Character ~= cc then return end
-         if cc:GetAttribute("NoHeadLerp") ~= true then
-            pcall(function() cc:SetAttribute("NoHeadLerp", true) end)
+      invisConn = RunService.Heartbeat:Connect(function()
+         if not invisEnabled then return end
+         if invisBusy then return end
+         local char = LocalPlayer.Character
+         local hum = char and char:FindFirstChildOfClass("Humanoid")
+         local root = char and char:FindFirstChild("HumanoidRootPart")
+         if not (hum and root) then return end
+         if hum.Health <= 0 then
+            return
          end
-         local rr = cc:FindFirstChild("HumanoidRootPart")
-         if rr and trueInvisMarker and trueInvisMarker.Parent then
-            pcall(function()
-               trueInvisMarker.CFrame = rr.CFrame
-               if trueInvisMarker.LocalTransparencyModifier ~= 0 then
-                  trueInvisMarker.LocalTransparencyModifier = 0
-               end
-            end)
-         end
-      end)
 
-      for _,d in ipairs(c:GetDescendants()) do trueInvisApplyPart(d) end
-      trueInvisDescConn = connect(c.DescendantAdded, trueInvisApplyPart)
-      trueInvisHealthConn = connect(hum.HealthChanged, function(health)
-         if health <= 0 then trueInvisStop() end
+         invisBusy = true
+         local savedCF, savedVel = root.CFrame, root.AssemblyLinearVelocity
+
+         pcall(function() char:SetAttribute("NoHeadLerp", true) end)
+         invisApplyTransparency(char)
+
+         if Invis.animHumanoid ~= hum then
+            stopAnim()
+            Invis.animHumanoid = hum
+         end
+         local animator = hum:FindFirstChildOfClass("Animator")
+         local track
+         if animator then
+            if not (Invis.track and Invis.track.Parent ~= nil) then
+               local anim = Instance.new("Animation")
+               anim.AnimationId = "rbxassetid://71181015443030"
+               Invis.track = animator:LoadAnimation(anim)
+               Invis.track.Priority = Enum.AnimationPriority.Action4
+               Invis.track:Play()
+               Invis.track:AdjustSpeed(0)
+               Invis.track:AdjustWeight(2000000000)
+            end
+            track = Invis.track
+            if track then
+               track.TimePosition = 13.45
+            end
+         end
+
+         RunService.RenderStepped:Wait()
+         if track and track.IsPlaying then pcall(function() track:Stop() end) end
+         invisBusy = false
       end)
    end
 
    InvisBox:AddToggle("TrueInvisible_Enabled", {
       Text="True Invisibility (animation)",
       Default=false,
-      Callback=function(v) if v then task.spawn(trueInvisStart) else trueInvisStop() end end,
+      Callback=function(v)
+         if v then
+            task.spawn(trueInvisStart)
+         else
+            trueInvisStop()
+         end
+      end,
    })
-   InvisBox:AddLabel({ Text="Throws your visual body far from your hitbox - opponents see nothing where you stand, but you can still attack. Holds your own body at 0.5 transparency. Auto-disables on death. Turn off before using other animations.", DoesWrap=true })
+   InvisBox:AddLabel({ Text="Animation-displacement invisibility. Plays the displacement anim for one render step, then stops it. Local parts are set to 0.5 transparency.", DoesWrap=true })
 
    connect(LocalPlayer.CharacterAdded, function()
       if Toggles.TrueInvisible_Enabled and Toggles.TrueInvisible_Enabled.Value then
          trueInvisStop()
          task.wait(0.8)
-         trueInvisStart()
+         if Toggles.TrueInvisible_Enabled and Toggles.TrueInvisible_Enabled.Value then
+            trueInvisStart()
+         end
       end
    end)
+
    onCleanup(trueInvisStop)
 
    local FlyBox = addGroup(PlayerTab,"Right","Flying","plane")
@@ -4872,7 +5105,19 @@ do
 
     connect(Players.PlayerRemoving,function(p) if Toggles.QoL_JoinLeave.Value then Library:Notify(playerLabel(p).." left",  3) end end)
 
-    UtilBox:AddToggle("QoL_FpsUnlock",{ Text="FPS Cap", Default=false, Callback=function(v) if type(setfpscap)~="function" then if v then Library:Notify("Your executor doesn't support setfpscap",4) end; return end; setfpscap(v and (tonumber(Options.QoL_FpsCap.Value) or 144) or 60) end })
+    local qolPrevFpsCap = nil
+    UtilBox:AddToggle("QoL_FpsUnlock",{ Text="FPS Cap", Default=false, Callback=function(v)
+        if type(setfpscap)~="function" then if v then Library:Notify("Your executor doesn't support setfpscap",4) end; return end
+        if v then
+            if qolPrevFpsCap == nil and type(getfpscap)=="function" then
+                local ok, cap = pcall(getfpscap); if ok then qolPrevFpsCap = cap end
+            end
+            setfpscap(tonumber(Options.QoL_FpsCap.Value) or 144)
+        elseif qolPrevFpsCap ~= nil then
+            pcall(function() setfpscap(qolPrevFpsCap) end)
+            qolPrevFpsCap = nil
+        end
+    end })
 
     UtilBox:AddInput("QoL_FpsCap",  { Text="FPS Cap Value", Default="144", Numeric=true, Finished=false, Placeholder="60-9999", Callback=function(v) if type(setfpscap)=="function" and Toggles.QoL_FpsUnlock and Toggles.QoL_FpsUnlock.Value then setfpscap(tonumber(v) or 144) end end })
 
@@ -4979,21 +5224,21 @@ do
 
             "Dash_Enabled","Dash_NoEndlag","Dash_Tracker","Combat_Safezone_Enabled",
 
-            "FlingAura_Enabled","LethalDash_Enabled","TouchFling_Enabled","V3_AntiHit","TrueInvisible_Enabled","V3_SniperEnabled",
-
-            "InstantTwisted_Enabled",
-
-            "Tech_V1_Enabled","Tech_Dripzdash_Enabled",
+            "FlingAura_Enabled","TouchFling_Enabled","V3_AntiHit","TrueInvisible_Enabled","V3_SniperEnabled",
 
             "Macro_Backdash1_Enabled","Macro_Backdash2_Enabled","Macro_Backdash3_Enabled","Macro_Backdash4_Enabled",
 
             "ESP_Skeleton","Appearance_Korblox","Appearance_Headless",
 
-            "MoveLock_Enabled",
-
         }
 
         for _,name in names do local t=Toggles[name]; if t then pcall(function() t:SetValue(false) end) end end
+
+        if BS and BS.toggleIds then
+
+            for _,id in ipairs(BS.toggleIds) do local t=Toggles[id]; if t then pcall(function() t:SetValue(false) end) end end
+
+        end
        pcall(Shared.renderRestore)
 
         Library:Notify("All features turned off",3)
@@ -5039,6 +5284,10 @@ do
 themeUiReady=true
 
 end -- Settings tab setup
+
+BS:Build(TechsTab, DefenseTab, QoLTab)
+
+BS:Start()
 
 end -- buildUI
 
