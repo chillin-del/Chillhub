@@ -1,0 +1,2842 @@
+------------------------------------------------------------
+-- CHILLHUB FORSAKEN
+-- Standalone build.
+-- Features:
+--   * Infinite Stamina (Survivor + Killer), counter shows ∞
+--   * Walk / Run speed changer
+--   * Anti tab (visual/screen effects only; no master "anti all" toggle)
+--   * QoL tab (Fullbright, Low Quality, Always Show Chat, Privacy Info)
+--   * Auto Block for Guest 1337 (blocks every killer M1, body lock + punch)
+--   * ESP: players, minions, survivor builds,
+--          projectiles, generators, items and objectives.
+--          (no NPC category, dead / ragdolled entities are skipped)
+------------------------------------------------------------
+
+-- SERVICES
+local RunService        = game:GetService("RunService")
+local Players           = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local LocalPlayer       = Players.LocalPlayer
+
+------------------------------------------------------------
+-- LOAD UI LIBRARY (Chillui)
+------------------------------------------------------------
+local repo = "https://raw.githubusercontent.com/chillin-del/Chillhub/main/"
+local okLib, Library = pcall(function() return loadstring(game:HttpGet(repo.."ChillHubUI.lua"))() end)
+if not okLib or not Library then error("[Forsaken] failed to load UI library: "..tostring(Library)) end
+
+local Options = Library.Options
+local Toggles = Library.Toggles
+
+-- Chillui keeps Options/Toggles in getgenv across reloads, so ids from an
+-- older version of this script can linger even though no element exists.
+local staleIds = {
+    "FS_ESP_ItemFilter",
+    "FS_ESP_Plants", "FS_ESP_Style_plants",
+    "FS_ESP_Currency", "FS_ESP_Style_currency",
+    "FS_ESP_NPCs", "FS_ESP_Style_npcs",
+    "FS_ESP_Ragdolls", "FS_ESP_Style_ragdolls",
+}
+-- removed anti-effect toggles (non-visual / master toggle removed)
+for _, name in ipairs({
+    "Bleeding","Burning","Confusion","Exhausted","Fatigue","Hacked","Haste","Helpless",
+    "Hemmorhage","Invisibility","Oblivious","Poisoned","Purified","Regeneration","Resistance",
+    "Slateskin","Slowness","Speed","Strength","Stunned","Undetectable","Vulnerable","Weakness",
+    "Babification","Frozen","FrozenHands","Gigantoform","IceStrike","IcyFeet","Shrunken","Upsidedown",
+    "Atropa","Corrupted","GlitchedOld","Marked","PoisonedThatKillsYou","Resonance",
+}) do
+    staleIds[#staleIds+1] = "FS_Anti_" .. name
+end
+staleIds[#staleIds+1] = "FS_Anti_All"
+for _, staleId in ipairs(staleIds) do
+    Options[staleId] = nil
+    Toggles[staleId] = nil
+end
+
+Library.Config.MenuKey = "P"
+
+------------------------------------------------------------
+-- STATE / HELPERS
+------------------------------------------------------------
+local unloaded = false
+local connections = {}
+local cleanupFns = {}
+
+local function connect(signal, fn)
+    local c = signal:Connect(fn)
+    table.insert(connections, c)
+    return c
+end
+
+local function onCleanup(fn) table.insert(cleanupFns, fn) end
+
+-- If a previous copy of the hub is still running (executor re-runs keep the
+-- old closures alive), tear it down first so its loops, render bindings and
+-- radius parts do not stack on top of this one.
+local previousCleanup = getgenv and getgenv().__FS_ForsakenUnload
+if type(previousCleanup) == "function" then
+    pcall(previousCleanup)
+end
+
+local function shutdown()
+    if unloaded then return end
+    unloaded = true
+    -- Let Chillui tear down its own window/cursor/tooltip for this copy.
+    -- Our own callback re-enters here, but the flag above makes it a no-op.
+    pcall(function() Library:Unload() end)
+    for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
+    for _, fn in ipairs(cleanupFns) do pcall(fn) end
+    local env = getgenv and getgenv()
+    if env and env.__FS_ForsakenUnload == shutdown then
+        env.__FS_ForsakenUnload = nil
+    end
+end
+if getgenv then getgenv().__FS_ForsakenUnload = shutdown end
+
+local function notify(text, dur)
+    pcall(function() Library:Notify(text, dur or 3) end)
+end
+
+local function isOn(id)
+    local t = Toggles[id]
+    return t ~= nil and t.Value == true
+end
+
+------------------------------------------------------------
+-- FORSAKEN STAMINA
+-- The game keeps a per-client sprinting object at
+-- ReplicatedStorage.Systems.Character.Game.Sprinting holding
+-- .Stamina / .MaxStamina / .StaminaLoss / .StaminaLossDisabled.
+-- Both Survivor and Killer use this same sprint system.
+------------------------------------------------------------
+local Sprinting
+local function getSprinting()
+    if Sprinting then return Sprinting end
+    local ok, mod = pcall(function()
+        local systems   = ReplicatedStorage:WaitForChild("Systems", 10)
+        local character = systems and systems:WaitForChild("Character", 10)
+        local gameFolder = character and character:WaitForChild("Game", 10)
+        local sprinting = gameFolder and gameFolder:WaitForChild("Sprinting", 10)
+        if not sprinting then return nil end
+        return require(sprinting)
+    end)
+    if ok and type(mod) == "table" then
+        Sprinting = mod
+        return mod
+    end
+    return nil
+end
+
+local function pinStamina(S)
+    if not S then return end
+    S.StaminaLossDisabled = true
+    local maxStamina = tonumber(S.MaxStamina) or 100
+    if tonumber(S.Stamina) ~= maxStamina then
+        S.Stamina = maxStamina
+        -- keep the game's stamina bar visually full
+        if S.__staminaChangedEvent then
+            pcall(function() S.__staminaChangedEvent:Fire(maxStamina, 0) end)
+        end
+    end
+end
+
+-- The game's own stamina counter lives at
+-- PlayerGui.TemporaryUI.PlayerInfo.Bars.Stamina.Amount and is rewritten to
+-- "current/max" whenever stamina changes. While infinite stamina is on we
+-- keep overwriting it with the infinity symbol, then put the real value
+-- back when the toggle is turned off.
+local staminaLabelCache = nil
+local staminaLabelOriginal = nil
+
+local function getStaminaLabel()
+    local label = staminaLabelCache
+    if label and label.Parent then return label end
+    staminaLabelCache = nil
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    local tui = pg and pg:FindFirstChild("TemporaryUI")
+    local info = tui and tui:FindFirstChild("PlayerInfo")
+    local bars = info and info:FindFirstChild("Bars")
+    local bar = bars and bars:FindFirstChild("Stamina")
+    local amount = bar and bar:FindFirstChild("Amount")
+    if amount and amount:IsA("TextLabel") then
+        staminaLabelCache = amount
+    end
+    return staminaLabelCache
+end
+
+local function paintStaminaInfinity()
+    local label = getStaminaLabel()
+    if not label then return end
+    if not (staminaLabelOriginal and staminaLabelOriginal.label == label) then
+        staminaLabelOriginal = { label = label, text = label.Text }
+    end
+    if label.Text ~= "∞" then
+        label.Text = "∞"
+    end
+end
+
+local function restoreStaminaLabel()
+    local label = getStaminaLabel()
+    if not label then return end
+    if staminaLabelOriginal and staminaLabelOriginal.label == label then
+        label.Text = staminaLabelOriginal.text
+        staminaLabelOriginal = nil
+        return
+    end
+    local S = getSprinting()
+    local cur = S and tonumber(S.Stamina)
+    local max = S and tonumber(S.MaxStamina)
+    if cur and max then
+        label.Text = string.format("%d/%d", math.round(cur), math.round(max))
+    end
+end
+
+local function staminaTick()
+    if unloaded then return end
+    if not isOn("FS_InfStamina") then return end
+    pinStamina(getSprinting())
+    paintStaminaInfinity()
+end
+
+connect(RunService.Heartbeat, staminaTick)
+
+-- re-resolve the object after respawn just in case
+connect(LocalPlayer.CharacterAdded, function()
+    task.defer(getSprinting)
+    task.defer(function()
+        if isOn("FS_InfStamina") then paintStaminaInfinity() end
+    end)
+end)
+
+local function setInfiniteStamina(state)
+    local S = getSprinting()
+    if state then
+        pinStamina(S)
+        paintStaminaInfinity()
+        notify("Infinite Stamina: ON", 2)
+    else
+        if S then S.StaminaLossDisabled = false end
+        restoreStaminaLabel()
+        notify("Infinite Stamina: OFF", 2)
+    end
+end
+
+onCleanup(restoreStaminaLabel)
+
+------------------------------------------------------------
+-- SPEED CHANGER (walk + run)
+--
+-- The game computes Humanoid.WalkSpeed every frame from
+-- Character.SpeedMultipliers: base speed × every child NumberValue.
+-- Instead of fighting that loop we add our own "FS_Speed" multiplier and
+-- solve it per frame so the final WalkSpeed matches the slider exactly,
+-- including during the sprint tween and while slowed.
+------------------------------------------------------------
+local SpeedCfg = {
+    enabled = false,
+    walk    = 16,
+    run     = 26,
+}
+
+local function getSpeedFolder()
+    local ch = LocalPlayer.Character
+    return ch and ch:FindFirstChild("SpeedMultipliers")
+end
+
+local function clearSpeedMultiplier()
+    local folder = getSpeedFolder()
+    local v = folder and folder:FindFirstChild("FS_Speed")
+    if v then pcall(function() v:Destroy() end) end
+end
+
+local function speedTick()
+    if unloaded or not SpeedCfg.enabled then return end
+    local ch = LocalPlayer.Character
+    local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+    local folder = ch and ch:FindFirstChild("SpeedMultipliers")
+    if not (hum and folder) then return end
+    if LocalPlayer:GetAttribute("SpeedMultipliersDisabled") then return end
+
+    local base = tonumber(hum:GetAttribute("BaseSpeed"))
+    if not base or base <= 0 then base = 16 end
+
+    -- the game holds its sprint multiplier here; anything above 1 means the
+    -- sprint key is engaged, so use the run slider instead of the walk one.
+    local sprintValue = folder:FindFirstChild("Sprinting")
+    local running = sprintValue and sprintValue:IsA("NumberValue")
+        and tonumber(sprintValue.Value) and tonumber(sprintValue.Value) > 1.05
+
+    local desired = running and SpeedCfg.run or SpeedCfg.walk
+    if desired <= 0 then return end
+
+    local other = 1
+    for _, child in ipairs(folder:GetChildren()) do
+        if child:IsA("ValueBase") and child.Name ~= "FS_Speed" then
+            local v = tonumber(child.Value)
+            if v then other = other * v end
+        end
+    end
+    if other <= 0 then other = 1 end
+
+    local mine = folder:FindFirstChild("FS_Speed")
+    if not mine then
+        mine = Instance.new("NumberValue")
+        mine.Name = "FS_Speed"
+        mine.Parent = folder
+    end
+    local want = desired / (base * other)
+    if math.abs(mine.Value - want) > 0.002 then
+        mine.Value = want
+    end
+end
+
+connect(RunService.Heartbeat, speedTick)
+
+connect(LocalPlayer.CharacterAdded, function()
+    task.defer(function()
+        if SpeedCfg.enabled then speedTick() end
+    end)
+end)
+
+local function setSpeedEnabled(state)
+    SpeedCfg.enabled = state == true
+    if state then
+        speedTick()
+        notify("Speed changer: ON", 2)
+    else
+        clearSpeedMultiplier()
+        notify("Speed changer: OFF", 2)
+    end
+end
+
+onCleanup(clearSpeedMultiplier)
+
+
+------------------------------------------------------------
+-- AUTO BLOCK (Guest 1337)
+--
+-- Guest's Block is a real ability on the server: it applies
+-- Resistance V for BlockDuration (1s) and only fully negates
+-- Basic Attacks (killer M1s). The client activates it through the
+-- game's own network layer:
+--   Network:FireServerConnection("UseActorAbility", "REMOTE_EVENT", "Block", nil)
+-- which is exactly what the ability hotkey does, so the server
+-- validates cooldowns/state normally.
+--
+-- Killer M1s are detected from the server-replicated attack
+-- animation on the killer's Animator. Block is fired the instant the
+-- attack animation starts while the killer is inside the radius and
+-- facing us, which lands before the hitbox becomes active. This never
+-- moves the player: it only reacts when an M1 is already in reach.
+------------------------------------------------------------
+local AutoBlock = {
+    enabled    = false,
+    radius     = 12,
+    showRadius = true,  -- show the orange trigger radius ring around killers
+    lock       = true,  -- camera lock + face killer after a successful block
+    punch      = true,  -- auto Punch (parry) after a successful block
+    hold       = 0.9,   -- seconds the camera stays locked
+    target     = nil,   -- killer rig that triggered the last block
+}
+
+-- animation keys used by killer MainAbility (M1) callbacks ONLY.
+-- Mined from every live killer Behavior (base + masked + skins):
+--   Slash                  (most killers: Slasher/Jason/Azure/Sukuna/Sixer/Fog/...)
+--   Slash1 / Slash2        (JohnDoe variants pick a random M1)
+--   SlashAir               (Nosferatwo airborne M1)
+--   EnragedSlash           (Slasher/SlasherSwift enraged M1)
+--   Attack                 (c00lkidd / Masked / OVERHAUL c00lkidd M1)
+--   Bite                   (Cat M1)
+--   Stab                   (Noli / Masked Noli M1)
+--   GolemSlash             (Azure golem M1)
+--   WalkspeedOverrideStart (Horse charge M1)
+-- Intentionally excludes non-M1 abilities (Behead, GashingWound, DemonicPursuit,
+-- MassInfection, Entanglement, etc.) to avoid false blocks.
+local ATTACK_ANIM_KEYS = {
+    slash                  = true,
+    slash1                 = true,
+    slash2                 = true,
+    slashair               = true,
+    enragedslash           = true,
+    attack                 = true,
+    bite                   = true,
+    stab                   = true,
+    golemslash             = true,
+    walkspeedoverridestart = true,
+}
+
+local ActorsMod = nil
+local NetworkMod = nil
+local watchedKillers = {}
+local blockReadyAt = 0
+
+local function getActorsModule()
+    if ActorsMod ~= nil then return ActorsMod end
+    local ok, mod = pcall(function()
+        return require(ReplicatedStorage.Modules.Gameplay.Actors)
+    end)
+    if ok and type(mod) == "table" then
+        ActorsMod = mod
+        return mod
+    end
+    return nil
+end
+
+local function getNetworkModule()
+    if NetworkMod ~= nil then return NetworkMod end
+    local ok, mod = pcall(function()
+        return require(ReplicatedStorage.Modules.Network.Network)
+    end)
+    if ok and type(mod) == "table" then
+        NetworkMod = mod
+        return mod
+    end
+    return nil
+end
+
+local function getMyActor()
+    local actors = getActorsModule()
+    if not actors or not actors.CurrentActors then return nil end
+    local a = actors.CurrentActors[LocalPlayer]
+    if a then return a end
+    local ch = LocalPlayer.Character
+    if ch then
+        for _, v in pairs(actors.CurrentActors) do
+            if v.Rig == ch then return v end
+        end
+    end
+    return nil
+end
+
+local function isGuestSurvivor(actor)
+    -- strongest marker: Guest's kit, regardless of skin display name
+    if actor then
+        local cfg = actor.Config
+        if cfg and (cfg.BlockCooldown ~= nil or cfg.BlockDuration ~= nil) then
+            return true
+        end
+        local behavior = actor.Behavior
+        local abilities = behavior and behavior.Abilities
+        if type(abilities) == "table" and abilities.Block then
+            return true
+        end
+    end
+
+    local name
+    if actor then
+        name = (actor.Config and actor.Config.DisplayName) or actor.ActorName
+    end
+    if type(name) == "string"
+        and string.find(string.lower(name), "guest", 1, true) then
+        return true
+    end
+    local ch = LocalPlayer.Character
+    if ch and string.find(string.lower(ch.Name), "guest", 1, true) then
+        return true
+    end
+    -- last resort: the game only shows this hotbar icon for Guest
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if pg then
+        local icon = pg:FindFirstChild("Block", true)
+        if icon and icon:FindFirstChild("AbilityName") then return true end
+    end
+    return false
+end
+
+local function normalizeAnimId(id)
+    if type(id) ~= "string" then return nil end
+    local num = string.match(id, "%d+")
+    return num and tonumber(num) or nil
+end
+
+-- Config.Animations entries are normally "rbxassetid://123", but a few
+-- configs store tables, so accept both shapes.
+local function addAnimValue(set, value)
+    if type(value) == "string" then
+        local num = normalizeAnimId(value)
+        if num then set[num] = true end
+    elseif type(value) == "table" then
+        addAnimValue(set, value.AnimationId or value.Id or value.Animation)
+    end
+end
+
+local function getKillerConfig(rig)
+    -- preferred: the client-side actor context built by the game
+    local actors = getActorsModule()
+    if actors and actors.CurrentActors then
+        for _, a in pairs(actors.CurrentActors) do
+            if a.Rig == rig and a.Config then return a.Config end
+        end
+    end
+
+    -- fallback: base killer asset by display name
+    local assets = ReplicatedStorage:FindFirstChild("Assets")
+    local killers = assets and assets:FindFirstChild("Killers")
+    local disp = rig:GetAttribute("ActorDisplayName")
+    if killers and type(disp) == "string" then
+        local folder = killers:FindFirstChild(disp)
+        local cfg = folder and folder:FindFirstChild("Config")
+        if cfg then
+            local ok, mod = pcall(require, cfg)
+            if ok and type(mod) == "table" then return mod end
+        end
+    end
+    return nil
+end
+
+-- All M1 animation ids across every base killer asset. Used as a fallback
+-- when the live actor is not available yet (or is shaped differently), so
+-- attacks are still recognized instead of silently doing nothing.
+-- Skin configs are not required here (there are ~400 of them and each is a
+-- ModuleScript); the live actor's own animation tracks cover skins below.
+local globalAttackIds = nil
+local function getGlobalAttackIds()
+    if globalAttackIds then return globalAttackIds end
+    local ids = {}
+    local assets = ReplicatedStorage:FindFirstChild("Assets")
+    local killers = assets and assets:FindFirstChild("Killers")
+    if killers then
+        for _, folder in ipairs(killers:GetChildren()) do
+            local cfg = folder:FindFirstChild("Config")
+            if cfg then
+                local ok, mod = pcall(require, cfg)
+                if ok and type(mod) == "table" and type(mod.Animations) == "table" then
+                    for key, value in pairs(mod.Animations) do
+                        if type(key) == "string" and ATTACK_ANIM_KEYS[string.lower(key)] then
+                            addAnimValue(ids, value)
+                        end
+                    end
+                end
+            end
+        end
+    end
+    globalAttackIds = ids
+    return ids
+end
+
+local function buildAttackIds(rig)
+    local ids = {}
+    local cfg = getKillerConfig(rig)
+    local anims = cfg and cfg.Animations
+    if type(anims) == "table" then
+        local disp = string.lower(tostring(rig:GetAttribute("ActorDisplayName") or ""))
+        for key, value in pairs(anims) do
+            if type(key) == "string" then
+                local k = string.lower(key)
+                if ATTACK_ANIM_KEYS[k]
+                    or (disp:find("horse", 1, true) and k == "walkspeedoverridestart") then
+                    addAnimValue(ids, value)
+                end
+            end
+        end
+    end
+
+    -- The live actor exposes its own AnimationTrack map (Actor.Animations).
+    -- Reading it means masks / skins / event variants are covered without
+    -- needing their Config, and it always matches the exact asset id the
+    -- server will replicate for this killer.
+    local actors = getActorsModule()
+    if actors and actors.CurrentActors then
+        for _, a in pairs(actors.CurrentActors) do
+            if a.Rig == rig and type(a.Animations) == "table" then
+                for key, track in pairs(a.Animations) do
+                    if type(key) == "string" and ATTACK_ANIM_KEYS[string.lower(key)] then
+                        local anim
+                        local ok = pcall(function() anim = track.Animation end)
+                        local id = ok and anim and anim.AnimationId
+                        addAnimValue(ids, id)
+                    end
+                end
+            end
+        end
+    end
+
+    for num in pairs(getGlobalAttackIds()) do
+        ids[num] = true
+    end
+    return ids
+end
+
+-- Replicates the safe parts of Actors:CanUseAbility("Block") locally
+-- without touching its client cooldown table (the client mirrors
+-- cooldowns as {TimePast, Duration} tables, which IsOnCooldown would
+-- try to compare as a number, so calling it blindly can error).
+local function canBlockNow(actor)
+    local ch = LocalPlayer.Character
+    if not ch then return false end
+
+    local hum = ch:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return false end
+
+    local cooldowns = actor and actor.Cooldowns
+    if cooldowns then
+        -- Respect real server cooldown so we don't spam/waste the local gate.
+        local blockCd = cooldowns.Block
+        if type(blockCd) == "number" then
+            local remain = blockCd - workspace:GetServerTimeNow()
+            if remain > 0 then
+                blockReadyAt = math.max(blockReadyAt, os.clock() + remain)
+                return false
+            end
+        end
+    end
+
+    -- Hard gates only. Don't block on Helpless/temporary disablers: those made
+    -- autoblock feel "broken" (and some are brief/desynced). Server validates.
+    if ch:GetAttribute("Ragdolling") then return false end
+    if ch:GetAttribute("Dead") then return false end
+    -- the game refuses abilities while holding a Tool
+    if ch:FindFirstChildOfClass("Tool") then return false end
+
+    return true
+end
+
+local function fireBlock(rig)
+    if unloaded or not AutoBlock.enabled then return end
+    local now = os.clock()
+    if now < blockReadyAt then return end
+
+    local actor = getMyActor()
+    if not isGuestSurvivor(actor) then return end
+    if not canBlockNow(actor) then return end
+
+    local net = getNetworkModule()
+    if not net then return end
+
+    local cooldown = tonumber(actor and actor.Config and actor.Config.BlockCooldown) or 27
+    blockReadyAt = now + math.max(1, cooldown) + 0.4
+
+    local ok = pcall(function()
+        net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", "Block", nil)
+    end)
+    if ok then
+        -- remember who we blocked, the success handler locks onto them
+        AutoBlock.target = rig
+    else
+        blockReadyAt = now + 1
+    end
+end
+
+local function onKillerAttackAnim(rig, ids, track)
+    if unloaded or not AutoBlock.enabled then return end
+    local anim = track and track.Animation
+    local num = anim and normalizeAnimId(anim.AnimationId)
+    local trackName = string.lower(tostring(track and track.Name or ""))
+    local animName = string.lower(tostring(anim and anim.Name or ""))
+    local keyMatch = ATTACK_ANIM_KEYS[trackName] or ATTACK_ANIM_KEYS[animName]
+    if not ((num and ids and ids[num]) or keyMatch) then return end
+
+    local khrp = rig:FindFirstChild("HumanoidRootPart")
+    local myChar = LocalPlayer.Character
+    local mhrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    if not (khrp and mhrp) then return end
+
+    local delta = khrp.Position - mhrp.Position
+    local dist = delta.Magnitude
+    if dist > AutoBlock.radius then return end
+
+    -- only bother if the killer is actually facing us (hitbox is in front);
+    -- be forgiving, killers often strafe while swinging
+    if dist > 4 then
+        local toMe = (mhrp.Position - khrp.Position).Unit
+        if khrp.CFrame.LookVector:Dot(toMe) < -0.15 then return end
+    end
+
+    fireBlock(rig)
+end
+
+local function watchKiller(rig)
+    if not rig or not rig:IsA("Model") then return end
+    local hum = rig:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+    local animator = hum:FindFirstChildOfClass("Animator")
+    if not animator then return end
+
+    local entry = watchedKillers[rig]
+    if entry and entry.animator == animator then
+        -- Animations can be created a moment after the actor exists (and
+        -- skins load their own tracks), so refresh the id set occasionally
+        -- instead of freezing the first snapshot forever.
+        local now = os.clock()
+        if now - (entry.builtAt or 0) > 1.5 then
+            entry.ids = buildAttackIds(rig)
+            entry.builtAt = now
+        end
+        return
+    end
+    if entry then pcall(function() entry.conn:Disconnect() end) end
+
+    local ids = buildAttackIds(rig)
+    if next(ids) == nil then
+        -- config not resolvable yet; retry on the next watch pass
+        watchedKillers[rig] = nil
+        return
+    end
+
+    local conn = animator.AnimationPlayed:Connect(function(track)
+        local live = watchedKillers[rig]
+        onKillerAttackAnim(rig, (live and live.ids) or ids, track)
+    end)
+    watchedKillers[rig] = { animator = animator, conn = conn, ids = ids, builtAt = os.clock() }
+end
+
+-- ------------------------------------------------------------
+-- POST-BLOCK FOLLOW-UP: camera lock + auto punch
+--
+-- The game confirms a landed Block by playing the BlockSuccess
+-- sound on the server, parented to our character's PrimaryPart
+-- (Guest1337.Behavior -> Sounds:Play(Config.Sounds.BlockSuccess)).
+-- That replicated Sound is our success trigger: no guessing, it is
+-- only ever created when the block actually negated an M1.
+--
+-- On success we briefly take the camera, look at the killer,
+-- turn the character toward them, fire Guest's Punch (the game
+-- converts it into a Parry while Blocked is still true) and then
+-- restore the original camera.
+-- ------------------------------------------------------------
+local CAMERA_LOCK_NAME = "FS_AutoBlockCam"
+
+-- Every Guest skin can override Sounds.BlockSuccess with its own asset id
+-- (base Guest1337 uses 132298811847315, but e.g. GeneGuest uses
+-- 81114852524420 and LittleBrother uses 125854302746190). Collect the
+-- ids from the actor we are actually playing plus every Guest config,
+-- so the success sound is always recognised regardless of the skin.
+local blockSuccessIds = nil
+
+local function addBlockSuccessValue(set, value)
+    if type(value) == "string" then
+        local num = string.match(value, "%d+")
+        if num then set[num] = true end
+    elseif type(value) == "table" then
+        for _, item in ipairs(value) do addBlockSuccessValue(set, item) end
+    end
+end
+
+local function collectBlockSuccessIds()
+    local set = { ["132298811847315"] = true } -- base Guest1337
+
+    local actors = getActorsModule()
+    local me = actors and actors.CurrentActors and actors.CurrentActors[LocalPlayer]
+    if me and me.Config and me.Config.Sounds then
+        addBlockSuccessValue(set, me.Config.Sounds.BlockSuccess)
+    end
+
+    local assets = ReplicatedStorage:FindFirstChild("Assets")
+    local function scanGuest(folder)
+        local cfg = folder and folder:FindFirstChild("Config")
+        if not cfg then return end
+        local ok, mod = pcall(require, cfg)
+        if ok and type(mod) == "table" and type(mod.Sounds) == "table" then
+            addBlockSuccessValue(set, mod.Sounds.BlockSuccess)
+        end
+    end
+
+    local survivors = assets and assets:FindFirstChild("Survivors")
+    scanGuest(survivors and survivors:FindFirstChild("Guest1337"))
+
+    local skins = assets and assets:FindFirstChild("Skins")
+    local skinSurvivors = skins and skins:FindFirstChild("Survivors")
+    local guestSkins = skinSurvivors and skinSurvivors:FindFirstChild("Guest1337")
+    if guestSkins then
+        for _, folder in ipairs(guestSkins:GetChildren()) do scanGuest(folder) end
+    end
+
+    return set
+end
+
+local camLockToken = 0
+local blockWatchConn = nil
+local lastBlockSuccessAt = 0
+
+-- The camera state to restore is kept in getgenv rather than in this
+-- closure: if the hub somehow runs twice, per-closure saves end up
+-- restoring "Scriptable" over the real camera type.
+local function stopCameraLock()
+    camLockToken = camLockToken + 1
+    pcall(function() RunService:UnbindFromRenderStep(CAMERA_LOCK_NAME) end)
+    local env = getgenv and getgenv()
+    local saved = env and env.__FS_CamSaved
+    local cam = workspace.CurrentCamera
+    if cam and saved then
+        pcall(function()
+            if saved.type then cam.CameraType = saved.type end
+            if saved.subject and saved.subject.Parent then
+                cam.CameraSubject = saved.subject
+            end
+        end)
+        env.__FS_CamSaved = nil
+    end
+end
+
+-- ------------------------------------------------------------
+-- BODY LOCK
+--
+-- Locking the camera alone is not enough: shiftlock / the control module
+-- keeps the body facing wherever it was, so the auto punch whiffs. While a
+-- block follow-up is active we disable Humanoid.AutoRotate and orient the
+-- HumanoidRootPart at the killer on every render step (after the camera and
+-- the control module have run), so the body faces them no matter what the
+-- camera or shiftlock does. Position is never changed.
+-- ------------------------------------------------------------
+local BODY_LOCK_NAME = "FS_AutoBlockBody"
+local bodyLockToken = 0
+
+local function stopBodyLock()
+    bodyLockToken = bodyLockToken + 1
+    pcall(function() RunService:UnbindFromRenderStep(BODY_LOCK_NAME) end)
+    local env = getgenv and getgenv()
+    local saved = env and env.__FS_BodySaved
+    if saved then
+        local ch = LocalPlayer.Character
+        local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+        if hum then
+            pcall(function() hum.AutoRotate = saved.autoRotate end)
+        end
+        env.__FS_BodySaved = nil
+    end
+end
+
+local function startBodyLock(rig, holdTime)
+    if not rig then return end
+    stopBodyLock()
+    local token = bodyLockToken
+
+    local env = getgenv and getgenv()
+    local ch = LocalPlayer.Character
+    local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+    if hum and env and not env.__FS_BodySaved then
+        env.__FS_BodySaved = { autoRotate = hum.AutoRotate }
+        hum.AutoRotate = false
+    end
+
+    RunService:BindToRenderStep(BODY_LOCK_NAME, Enum.RenderPriority.Camera.Value + 3, function()
+        local myChar = LocalPlayer.Character
+        local hrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
+        local khrp = rig.Parent and rig:FindFirstChild("HumanoidRootPart")
+        if not (hrp and khrp) then return end
+
+        local flat = Vector3.new(khrp.Position.X, hrp.Position.Y, khrp.Position.Z)
+        if (flat - hrp.Position).Magnitude > 0.05 then
+            pcall(function()
+                hrp.CFrame = CFrame.lookAt(hrp.Position, flat)
+            end)
+        end
+    end)
+
+    task.delay(math.max(0.2, tonumber(holdTime) or 0.9), function()
+        if bodyLockToken == token then stopBodyLock() end
+    end)
+end
+
+local function startCameraLock(rig, holdTime, lockCamera)
+    if not rig then return end
+
+    if lockCamera == false then
+        stopCameraLock()
+    else
+        local cam = workspace.CurrentCamera
+        if cam then
+            stopCameraLock()
+            local token = camLockToken
+            local env = getgenv and getgenv()
+            if env and not env.__FS_CamSaved then
+                env.__FS_CamSaved = { type = cam.CameraType, subject = cam.CameraSubject }
+            end
+            cam.CameraType = Enum.CameraType.Scriptable
+
+            RunService:BindToRenderStep(CAMERA_LOCK_NAME, Enum.RenderPriority.Camera.Value + 1, function()
+                local current = workspace.CurrentCamera
+                local myChar = LocalPlayer.Character
+                local myHead = myChar and (myChar:FindFirstChild("Head") or myChar:FindFirstChild("HumanoidRootPart"))
+                local kHead = rig.Parent and (rig:FindFirstChild("Head") or rig:FindFirstChild("HumanoidRootPart"))
+                if not (current and myHead and kHead) then return end
+
+                local target = kHead.Position
+                local eye = myHead.Position + Vector3.new(0, 1.6, 0)
+                local dir = target - eye
+                if dir.Magnitude < 0.1 then return end
+
+                -- shoulder view looking straight at the killer
+                local camPos = eye - dir.Unit * 7 + Vector3.new(0, 1.2, 0)
+                current.CFrame = CFrame.lookAt(camPos, target)
+            end)
+
+            task.delay(math.max(0.15, tonumber(holdTime) or 0.9), function()
+                if camLockToken == token then stopCameraLock() end
+            end)
+        end
+    end
+
+    -- always turn the body as well, even when the camera lock is disabled
+    startBodyLock(rig, holdTime)
+end
+
+local function faceTarget(rig)
+    local myChar = LocalPlayer.Character
+    local hrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    local khrp = rig and rig:FindFirstChild("HumanoidRootPart")
+    if not (hrp and khrp) then return end
+
+    -- rotate in place toward the killer (position is untouched)
+    local flat = Vector3.new(khrp.Position.X, hrp.Position.Y, khrp.Position.Z)
+    if (flat - hrp.Position).Magnitude > 0.05 then
+        pcall(function()
+            hrp.CFrame = CFrame.lookAt(hrp.Position, flat)
+        end)
+    end
+end
+
+local function firePunch()
+    if unloaded or not AutoBlock.punch then return end
+    local net = getNetworkModule()
+    if not net then return end
+    pcall(function()
+        net:FireServerConnection("UseActorAbility", "REMOTE_EVENT", "Punch", nil)
+    end)
+end
+
+local function findNearestKiller(maxDist)
+    local pf = workspace:FindFirstChild("Players")
+    local kf = pf and pf:FindFirstChild("Killers")
+    local myChar = LocalPlayer.Character
+    local hrp = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    if not (kf and hrp) then return nil end
+
+    local best, bestDist = nil, maxDist
+    for _, rig in ipairs(kf:GetChildren()) do
+        local kr = rig:FindFirstChild("HumanoidRootPart")
+        if kr then
+            local d = (kr.Position - hrp.Position).Magnitude
+            if d <= bestDist then
+                best, bestDist = rig, d
+            end
+        end
+    end
+    return best
+end
+
+local function onBlockSuccess()
+    if unloaded or not AutoBlock.enabled then return end
+    local now = os.clock()
+    if now - lastBlockSuccessAt < 0.6 then return end
+    lastBlockSuccessAt = now
+
+    local rig = AutoBlock.target
+    if not (rig and rig.Parent) then
+        rig = findNearestKiller(AutoBlock.radius + 10)
+    end
+
+    if rig and (AutoBlock.lock or AutoBlock.punch) then
+        startCameraLock(rig, AutoBlock.hold, AutoBlock.lock)
+    end
+    if rig then
+        faceTarget(rig)
+    end
+    if AutoBlock.punch then
+        task.delay(0.12, firePunch)
+    end
+end
+
+local function isBlockSuccessSound(inst)
+    if not (inst and inst:IsA("Sound")) then return false end
+    if not blockSuccessIds then blockSuccessIds = collectBlockSuccessIds() end
+
+    -- the clone is either named after the asset id or holds it in SoundId
+    local id = tostring(inst.SoundId or "")
+    local name = tostring(inst.Name or "")
+    local num = string.match(id, "%d+") or string.match(name, "%d+")
+    if num and blockSuccessIds[num] then return true end
+    return string.find(string.lower(name), "blocksuccess", 1, true) ~= nil
+end
+
+local function attachBlockWatcher()
+    blockSuccessIds = collectBlockSuccessIds()
+
+    if blockWatchConn then
+        pcall(function() blockWatchConn:Disconnect() end)
+        blockWatchConn = nil
+    end
+
+    local ch = LocalPlayer.Character
+    if not ch then return end
+
+    -- catch a sound that was created a moment before we attached
+    for _, inst in ipairs(ch:GetDescendants()) do
+        if isBlockSuccessSound(inst) then
+            task.defer(onBlockSuccess)
+            break
+        end
+    end
+
+    blockWatchConn = ch.DescendantAdded:Connect(function(inst)
+        if isBlockSuccessSound(inst) then onBlockSuccess() end
+    end)
+end
+
+-- ------------------------------------------------------------
+-- radius visualizer: a translucent disc on the ground around each
+-- killer showing exactly where Block will trigger. It is purely
+-- cosmetic (no collision, no query) and never moves the player.
+-- ------------------------------------------------------------
+local radiusRings = {}
+
+-- Sweep rings left behind by an earlier execution. Re-running the script
+-- replaces the old closure, so those parts are no longer reachable and
+-- would otherwise pile up in workspace for the rest of the match.
+local function sweepOrphanRings()
+    for _, d in ipairs(workspace:GetChildren()) do
+        if d.Name == "FS_AutoBlockRadius" then
+            pcall(function() d:Destroy() end)
+        end
+    end
+end
+sweepOrphanRings()
+
+local function destroyRing(rig)
+    local ring = radiusRings[rig]
+    if ring then
+        pcall(function() ring:Destroy() end)
+        radiusRings[rig] = nil
+    end
+end
+
+local function clearRings()
+    for rig in pairs(radiusRings) do
+        destroyRing(rig)
+    end
+end
+
+local function updateRing(rig)
+    local hrp = rig:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+
+    local ring = radiusRings[rig]
+    if not ring or not ring.Parent then
+        ring = Instance.new("Part")
+        ring.Name = "FS_AutoBlockRadius"
+        ring.Shape = Enum.PartType.Cylinder
+        ring.Anchored = true
+        ring.CanCollide = false
+        ring.CanQuery = false
+        ring.CanTouch = false
+        ring.CastShadow = false
+        ring.Material = Enum.Material.Neon
+        ring.Color = Color3.fromRGB(255, 150, 0)
+        ring.Transparency = 0.72
+        ring.Parent = workspace
+        radiusRings[rig] = ring
+    end
+
+    local r = math.max(0.5, AutoBlock.radius)
+    ring.Size = Vector3.new(0.12, r * 2, r * 2)
+
+    -- drop the circle onto whatever the killer is standing on
+    local groundY = hrp.Position.Y - 2.7
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = { ring, rig }
+    local hit = workspace:Raycast(hrp.Position, Vector3.new(0, -40, 0), params)
+    if hit then groundY = hit.Position.Y + 0.08 end
+
+    -- Cylinder parts run along their X axis, so rotate it upright to
+    -- lay flat like a radius circle on the ground.
+    ring.CFrame = CFrame.new(Vector3.new(hrp.Position.X, groundY, hrp.Position.Z))
+        * CFrame.Angles(0, 0, math.rad(90))
+end
+
+local lastKillerWatch = 0
+local function autoBlockTick()
+    if unloaded then return end
+
+    local pf = workspace:FindFirstChild("Players")
+    local kf = pf and pf:FindFirstChild("Killers")
+
+    -- keep the radius circles glued to the killers every frame
+    if AutoBlock.enabled and AutoBlock.showRadius then
+        if kf then
+            for _, rig in ipairs(kf:GetChildren()) do
+                if rig:IsA("Model") then updateRing(rig) end
+            end
+        end
+        for rig in pairs(radiusRings) do
+            if not rig.Parent then destroyRing(rig) end
+        end
+    elseif next(radiusRings) ~= nil then
+        clearRings()
+    end
+
+    local now = os.clock()
+    if now - lastKillerWatch < 0.25 then return end
+    lastKillerWatch = now
+
+    if kf then
+        for _, rig in ipairs(kf:GetChildren()) do
+            if rig:IsA("Model") then watchKiller(rig) end
+        end
+    end
+
+    for rig, entry in pairs(watchedKillers) do
+        if not rig.Parent then
+            pcall(function() entry.conn:Disconnect() end)
+            watchedKillers[rig] = nil
+        end
+    end
+end
+connect(RunService.Heartbeat, autoBlockTick)
+
+connect(LocalPlayer.CharacterAdded, function()
+    for _, entry in pairs(watchedKillers) do
+        pcall(function() entry.conn:Disconnect() end)
+    end
+    watchedKillers = {}
+    blockReadyAt = 0
+    clearRings()
+    stopCameraLock()
+    stopBodyLock()
+    AutoBlock.target = nil
+    task.defer(attachBlockWatcher)
+end)
+
+task.defer(attachBlockWatcher)
+
+onCleanup(function()
+    for _, entry in pairs(watchedKillers) do
+        pcall(function() entry.conn:Disconnect() end)
+    end
+    watchedKillers = {}
+    clearRings()
+    sweepOrphanRings()
+    stopCameraLock()
+    stopBodyLock()
+    if blockWatchConn then
+        pcall(function() blockWatchConn:Disconnect() end)
+        blockWatchConn = nil
+    end
+end)
+
+------------------------------------------------------------
+-- ANTI-EFFECTS (visual/screen effects only)
+------------------------------------------------------------
+local STATUS_NAMES = {
+    "Blindness",      -- screen blur / flash
+    "Nausea",         -- camera distortion
+    "Subspaced",      -- pink vignette/blur/contrast/dizzy overlay
+    "Glitched",       -- glitched health/stamina UI overlay
+    "Hallucination",  -- visual/audible hallucination spam (client-side)
+}
+
+local AntiCfg = {}
+for _, name in ipairs(STATUS_NAMES) do
+    AntiCfg[name] = false
+end
+
+local function antiOn(name)
+    return AntiCfg[name] == true
+end
+
+local StatusesMod = nil
+local function getStatusesModule()
+    if StatusesMod then return StatusesMod end
+    local ok, mod = pcall(function()
+        return require(ReplicatedStorage.Modules.Gameplay.Statuses)
+    end)
+    if ok and type(mod) == "table" then
+        StatusesMod = mod
+        return mod
+    end
+    return nil
+end
+
+local antiSaved = {}
+local function antiNoop() end
+
+local function suppressStatus(name, record)
+    if not (record and record.Info) then return end
+    local saved = antiSaved[name]
+    if not saved or saved.record ~= record or saved.info ~= record.Info then
+        local prev = (saved and saved.info == record.Info) and saved or nil
+        local applied = (prev and prev.Applied) or record.Info.Applied
+        local heartbeat = (prev and prev.Heartbeat) or record.Info.Heartbeat
+        local removed = (prev and prev.Removed) or record.Info.Removed
+        if applied == antiNoop or heartbeat == antiNoop or removed == antiNoop then
+            return
+        end
+        saved = {
+            record    = record,
+            info      = record.Info,
+            Applied   = applied,
+            Heartbeat = heartbeat,
+            Removed   = removed,
+            uiVisible = record.UI and record.UI.Visible,
+        }
+        antiSaved[name] = saved
+        pcall(function()
+            if removed then removed(record.Info) end
+        end)
+    end
+    record.Info.Applied = antiNoop
+    record.Info.Heartbeat = antiNoop
+    record.Info.Removed = antiNoop
+    if record.UI and record.UI.Parent then
+        record.UI.Visible = false
+    end
+end
+
+local function restoreStatus(name, record)
+    local saved = antiSaved[name]
+    if not saved then return end
+    antiSaved[name] = nil
+    local info = (record and record.Info) or saved.info
+    if not info then return end
+    info.Applied = saved.Applied
+    info.Heartbeat = saved.Heartbeat
+    info.Removed = saved.Removed
+    if record and record.UI and record.UI.Parent then
+        record.UI.Visible = saved.uiVisible ~= false
+    end
+    if record and record.Info == info and saved.record == record then
+        pcall(function()
+            if info.Applied then info:Applied() end
+        end)
+    end
+end
+
+local function applyAnti()
+    local mod = getStatusesModule()
+    if not mod or type(mod.CurrentStatuses) ~= "table" then return end
+    local list = mod.CurrentStatuses[LocalPlayer]
+    if type(list) ~= "table" then return end
+
+    for name, record in pairs(list) do
+        if antiOn(name) then
+            suppressStatus(name, record)
+        elseif antiSaved[name] then
+            restoreStatus(name, record)
+        end
+    end
+    for name, saved in pairs(antiSaved) do
+        if list[name] == nil then
+            local info = saved.info
+            if info then
+                info.Applied = saved.Applied
+                info.Heartbeat = saved.Heartbeat
+                info.Removed = saved.Removed
+            end
+            antiSaved[name] = nil
+        end
+    end
+end
+
+local function destroyNamed(parent, name)
+    if not parent then return end
+    local inst = parent:FindFirstChild(name)
+    if inst then pcall(function() inst:Destroy() end) end
+end
+
+local antiSweepAt = 0
+local function sweepAntiVisuals(now)
+    if now - antiSweepAt < 0.1 then return end
+    antiSweepAt = now
+
+    local lighting = game:GetService("Lighting")
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    local ch = LocalPlayer.Character
+    local primary = ch and ch.PrimaryPart
+
+    if antiOn("Blindness") then
+        destroyNamed(lighting, "BlindnessBlur")
+    end
+
+    if antiOn("Subspaced") then
+        destroyNamed(lighting, "SubspaceVFXBlur")
+        destroyNamed(lighting, "SubspaceVFXContrast")
+        destroyNamed(pg, "SubspaceVFXVignette")
+        if ch then
+            for _, inst in ipairs(ch:GetChildren()) do
+                if inst:IsA("Highlight") and inst:GetAttribute("SubspaceOutline") then
+                    pcall(function() inst:Destroy() end)
+                end
+            end
+        end
+    end
+
+    if primary then
+        for _, inst in ipairs(primary:GetChildren()) do
+            local n = tostring(inst.Name)
+            if string.sub(n, -9) == "StatusSFX" then
+                local statusName = string.sub(n, 1, #n - 9)
+                if antiOn(statusName) then
+                    pcall(function() inst:Destroy() end)
+                end
+            end
+        end
+    end
+
+    local mainUI = pg and pg:FindFirstChild("MainUI")
+    local container = mainUI and mainUI:FindFirstChild("StatusContainer")
+    if container then
+        for _, entry in ipairs(container:GetChildren()) do
+            if antiOn(entry.Name) then
+                entry.Visible = false
+            end
+        end
+    end
+end
+
+local function antiTick()
+    if unloaded then return end
+    local now = os.clock()
+    applyAnti()
+    sweepAntiVisuals(now)
+end
+
+connect(RunService.Heartbeat, antiTick)
+
+local function restoreAllAnti()
+    local mod = getStatusesModule()
+    local list = mod and type(mod.CurrentStatuses) == "table"
+        and mod.CurrentStatuses[LocalPlayer] or nil
+    for name in pairs(antiSaved) do
+        restoreStatus(name, list and list[name])
+    end
+    antiSaved = {}
+end
+
+onCleanup(function()
+    restoreAllAnti()
+end)
+
+------------------------------------------------------------
+-- QOL
+------------------------------------------------------------
+local QOLCfg = {
+    fullbright = false,
+    lowQuality = false,
+    alwaysChat = false,
+}
+
+local LightingSvc = game:GetService("Lighting")
+local StarterGuiSvc = game:GetService("StarterGui")
+local TextChatService = game:GetService("TextChatService")
+
+local fbSaved = nil
+local function applyFullbright(on)
+    if on then
+        if not fbSaved then
+            fbSaved = {
+                Ambient = LightingSvc.Ambient,
+                OutdoorAmbient = LightingSvc.OutdoorAmbient,
+                Brightness = LightingSvc.Brightness,
+                ClockTime = LightingSvc.ClockTime,
+                FogEnd = LightingSvc.FogEnd,
+                FogStart = LightingSvc.FogStart,
+                GlobalShadows = LightingSvc.GlobalShadows,
+                ExposureCompensation = LightingSvc.ExposureCompensation,
+            }
+        end
+        LightingSvc.Ambient = Color3.new(1, 1, 1)
+        LightingSvc.OutdoorAmbient = Color3.new(1, 1, 1)
+        LightingSvc.Brightness = 2
+        LightingSvc.ClockTime = 14
+        LightingSvc.FogStart = 0
+        LightingSvc.FogEnd = 100000
+        LightingSvc.GlobalShadows = false
+        LightingSvc.ExposureCompensation = 0
+    else
+        if fbSaved then
+            for k, v in pairs(fbSaved) do
+                pcall(function() LightingSvc[k] = v end)
+            end
+            fbSaved = nil
+        end
+    end
+end
+
+local lqSaved = nil
+local function setPostEffectsEnabled(enabled)
+    for _, inst in ipairs(LightingSvc:GetDescendants()) do
+        if inst:IsA("PostEffect") then
+            pcall(function() inst.Enabled = enabled end)
+        end
+    end
+    for _, inst in ipairs(LightingSvc:GetChildren()) do
+        if inst:IsA("Atmosphere") or inst:IsA("Clouds") then
+            pcall(function() inst.Enabled = enabled end)
+        end
+    end
+end
+
+local function applyLowQuality(on)
+    if on then
+        if not lqSaved then
+            lqSaved = {
+                GlobalShadows = LightingSvc.GlobalShadows,
+                FogEnd = LightingSvc.FogEnd,
+                quality = nil,
+                post = {},
+                atmosphere = {},
+            }
+            for _, inst in ipairs(LightingSvc:GetDescendants()) do
+                if inst:IsA("PostEffect") then
+                    lqSaved.post[inst] = inst.Enabled
+                end
+            end
+            for _, inst in ipairs(LightingSvc:GetChildren()) do
+                if inst:IsA("Atmosphere") or inst:IsA("Clouds") then
+                    lqSaved.atmosphere[inst] = inst.Enabled
+                end
+            end
+            pcall(function() lqSaved.quality = settings().Rendering.QualityLevel end)
+        end
+        LightingSvc.GlobalShadows = false
+        LightingSvc.FogEnd = 100000
+        setPostEffectsEnabled(false)
+        pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
+    else
+        if lqSaved then
+            pcall(function() LightingSvc.GlobalShadows = lqSaved.GlobalShadows end)
+            pcall(function() LightingSvc.FogEnd = lqSaved.FogEnd end)
+            for inst, en in pairs(lqSaved.post or {}) do
+                if inst and inst.Parent then pcall(function() inst.Enabled = en end) end
+            end
+            for inst, en in pairs(lqSaved.atmosphere or {}) do
+                if inst and inst.Parent then pcall(function() inst.Enabled = en end) end
+            end
+            if lqSaved.quality then
+                pcall(function() settings().Rendering.QualityLevel = lqSaved.quality end)
+            end
+            lqSaved = nil
+        end
+    end
+end
+
+local function applyAlwaysShowChat(on)
+    QOLCfg.alwaysChat = on == true
+    pcall(function() StarterGuiSvc:SetCoreGuiEnabled(Enum.CoreGuiType.Chat, true) end)
+    if on then
+        pcall(function()
+            local cfg = TextChatService:FindFirstChildOfClass("ChatWindowConfiguration")
+            if cfg then cfg.Enabled = true end
+        end)
+    end
+end
+
+connect(RunService.Heartbeat, function()
+    if unloaded then return end
+    if QOLCfg.fullbright then
+        LightingSvc.Ambient = Color3.new(1, 1, 1)
+        LightingSvc.OutdoorAmbient = Color3.new(1, 1, 1)
+        LightingSvc.Brightness = 2
+        LightingSvc.ClockTime = 14
+        LightingSvc.FogEnd = 100000
+        LightingSvc.GlobalShadows = false
+    end
+    if QOLCfg.alwaysChat then
+        pcall(function() StarterGuiSvc:SetCoreGuiEnabled(Enum.CoreGuiType.Chat, true) end)
+        pcall(function()
+            local cfg = TextChatService:FindFirstChildOfClass("ChatWindowConfiguration")
+            if cfg then cfg.Enabled = true end
+        end)
+    end
+end)
+
+onCleanup(function()
+    QOLCfg.fullbright = false
+    QOLCfg.lowQuality = false
+    QOLCfg.alwaysChat = false
+    applyFullbright(false)
+    applyLowQuality(false)
+end)
+
+------------------------------------------------------------
+-- ESP / VISUALS
+--
+-- Verified against the live game:
+--   Players      : Workspace.Players.Killers / .Survivors
+--   Dynamic objs : Workspace.Map.Ingame (direct children)
+--   Minions      : models with a Humanoid under Map.Ingame
+--                  (e.g. 1x "Zombie"/"Mafia3", c00lkidd
+--                   "PizzaDeliveryRig", Noli hallucinations)
+--   Survivor     : Builderman "Sentry"/"Dispenser",
+--                  Taph "TripwireHook", Elliot "ElliotScooter",
+--                  JaneDoe "CrystalShield"/"CrystalTemplate"
+--   Projectiles  : "BulbProjectile", "HumanoidRootProjectile",
+--                  "BloodOrb", "Bats", "Voidstar",
+--                  "WindSlashProjectile", "Spike", "Swords",
+--                  "CataclysmExplode", plus any other dynamic part/model
+--                  parented to Map.Ingame.
+--   Generators   : Workspace.Map.Ingame.Map.Generator /
+--                  .FakeGenerator (Positions.Center)
+--   Items        : spawned item models parented to Map.Ingame.Map
+--                  (ReplicatedStorage.Assets.Items names)
+--   Graffiti     : Map.Ingame.Map.Graffiti points
+------------------------------------------------------------
+local Camera = workspace.CurrentCamera
+
+------------------------------------------------------------
+-- FOV (drives the game's own multiplier system)
+-- Camera.FieldOfView gets overwritten every frame by the game, so
+-- setting the character's FOVMultipliers.FOVSetting value is the
+-- only reliable way to change it (base FOV is 70).
+------------------------------------------------------------
+local function getFOVSetting()
+    local ch = LocalPlayer.Character
+    if not ch then return nil end
+    local folder = ch:FindFirstChild("FOVMultipliers")
+    if not folder then return nil end
+    return folder:FindFirstChild("FOVSetting")
+end
+
+local originalFOVMultiplier = nil
+do
+    local v = getFOVSetting()
+    if v and v:IsA("NumberValue") then
+        originalFOVMultiplier = v.Value
+    end
+end
+local originalFOV = math.floor(((originalFOVMultiplier or (80 / 70)) * 70) + 0.5)
+local fovValue = originalFOV
+local fovGeneration = 0
+
+local function applyFOV(value)
+    fovGeneration = fovGeneration + 1
+    local gen = fovGeneration
+    local ch = LocalPlayer.Character
+    if not ch then return end
+    local target = value / 70
+
+    local function setOnce()
+        local folder = ch:FindFirstChild("FOVMultipliers")
+        local v = folder and folder:FindFirstChild("FOVSetting")
+        if v and v:IsA("NumberValue") then
+            v.Value = target
+        end
+    end
+
+    -- keep correcting for a few seconds so the game's own FOV setup
+    -- (which runs shortly after a spawn) cannot stomp the slider
+    task.spawn(function()
+        for _ = 1, 40 do
+            if unloaded or gen ~= fovGeneration or LocalPlayer.Character ~= ch then return end
+            setOnce()
+            task.wait(0.2)
+        end
+    end)
+end
+
+-- keep the chosen FOV after respawns
+connect(LocalPlayer.CharacterAdded, function()
+    task.defer(function() applyFOV(fovValue) end)
+end)
+
+local hasDrawing = false
+do
+    local ok, d = pcall(function() return Drawing end)
+    if ok and type(d) == "table" then hasDrawing = true end
+end
+
+local ESPCfg = {
+    enabled      = false,
+    killer       = true,
+    survivors    = true,
+    spectators   = false,
+    minions      = true,
+    builds       = true,
+    projectiles  = true,
+    generators   = true,
+    items        = true,
+    carried      = false,
+    graffiti     = true,
+
+    boxes        = true,
+    tracers      = true,
+    names        = true,
+    distances    = true,
+    health       = true,
+    highlight    = false,
+    maxDist      = 1000,
+    itemSet      = {},
+    style        = {},
+}
+
+-- per-category display override. No entry for a category means "use the
+-- global Display switches"; once a category has its own set, only that set
+-- is honoured (so deselecting everything hides that category).
+-- dynamic ability targets use singular category names ("projectile",
+-- "build", "minion") while the UI stores plural settings keys.
+local STYLE_CAT = {
+    projectile = "projectiles",
+    build      = "builds",
+    minion     = "minions",
+}
+
+local function styleOn(cat, key)
+    local s = ESPCfg.style[STYLE_CAT[cat] or cat]
+    if s then return s[key] == true end
+    return ESPCfg[key] == true
+end
+
+local C = {
+    killer     = Color3.fromRGB(255, 60, 60),
+    survivor   = Color3.fromRGB(60, 230, 90),
+    minion     = Color3.fromRGB(255, 150, 40),
+    projectile = Color3.fromRGB(255, 220, 60),
+    build      = Color3.fromRGB(80, 200, 255),
+    generator  = Color3.fromRGB(255, 200, 60),
+    item       = Color3.fromRGB(90, 170, 255),
+    objective  = Color3.fromRGB(255, 110, 190),
+    spectator  = Color3.fromRGB(160, 160, 160),
+}-- name tables pulled from the game's killer/survivor asset Configs
+local PROJECTILE_NAMES = {
+    BulbProjectile        = true,
+    HumanoidRootProjectile = true,
+    BloodOrb              = true,
+    Bats                  = true,
+    Voidstar              = true,
+    WindSlashProjectile   = true,
+    FailProjectile        = true,
+    Spike                 = true,
+    Swords                = true,
+    CataclysmExplode      = true,
+    PuddleRootTemplate    = true,
+}
+
+local BUILD_NAMES = {
+    Sentry           = true,
+    Dispenser        = true,
+    TripwireHook     = true,
+    ExplosionVFX     = true,
+    ElliotScooter    = true,
+    CrystalShield    = true,
+    CrystalTemplate  = true,
+    Vandalism_PRESET = true,
+    ZonePole         = true,
+    S8VFX            = true,
+    RitualMarker     = true,
+    GhostFire        = true,
+}
+
+local NOLI_NAMES = {
+    noliLaugh    = true,
+    FakeGenerator = true,
+}
+
+local MINION_NAMES = {
+    Zombie                = true,
+    Mafia3                = true,
+    PizzaDeliveryRig      = true,
+    PizzaDeliveryBotModel = true,
+    Minion                = true,
+}
+
+-- deliberately ignored: generic shockwaves, invisible hitboxes, aim points,
+-- spawn decorations and UI markers. These are noisy and never useful.
+local IGNORED_NAMES = {
+    Shockwave          = true,
+    ShockwaveProjectile = true,
+    CollisionHitbox    = true,
+    QueryHitbox        = true,
+    EndPoint           = true,
+    LandPart           = true,
+    SpawnLogo          = true,
+    GeneratorWarning   = true,
+    GeneratorIncoming  = true,
+    FlashStepLine      = true,
+    FS_AutoBlockRadius = true,
+}
+
+-- read the game's own killer/survivor Config modules and remember every
+-- Instance name they reference that looks like a minion / projectile /
+-- ability object. This is how we catch killers we don't hardcode, e.g.
+-- c00lkidd's pizza minion or newer killer abilities.
+local harvestedCategory = {}
+local harvestStarted = false
+
+local function harvestConfigNames()
+    if harvestStarted then return end
+    harvestStarted = true
+
+    local assets = ReplicatedStorage:FindFirstChild("Assets")
+    if not assets then return end
+    local roots = { assets:FindFirstChild("Killers"), assets:FindFirstChild("Survivors") }
+
+    for _, root in ipairs(roots) do
+        if root then
+            for _, folder in ipairs(root:GetChildren()) do
+                local cfg = folder:FindFirstChild("Config")
+                if cfg and cfg:IsA("ModuleScript") then
+                    local ok, mod = pcall(require, cfg)
+                    if ok and type(mod) == "table" and type(mod.Instances) == "table" then
+                        for key, v in pairs(mod.Instances) do
+                            if typeof(v) == "Instance" and v.Name ~= "" then
+                                local low = string.lower(tostring(key) .. " " .. v.Name)
+                                local cat
+                                if string.find(low, "sentry", 1, true)
+                                    or string.find(low, "dispenser", 1, true)
+                                    or string.find(low, "tripwire", 1, true)
+                                    or string.find(low, "turret", 1, true)
+                                    or string.find(low, "crystal", 1, true)
+                                    or string.find(low, "scooter", 1, true) then
+                                    cat = "build"
+                                elseif string.find(low, "projectile", 1, true)
+                                    or string.find(low, "entangle", 1, true)
+                                    or string.find(low, "massinfection", 1, true)
+                                    or string.find(low, "slash", 1, true)
+                                    or string.find(low, "bats", 1, true) then
+                                    cat = "projectile"
+                                elseif string.find(low, "infection", 1, true) then
+                                    cat = "projectile"
+                                elseif string.find(low, "minion", 1, true)
+                                    or string.find(low, "zombie", 1, true)
+                                    or string.find(low, "mafia", 1, true)
+                                    or string.find(low, "pizza", 1, true)
+                                    or string.find(low, "summon", 1, true)
+                                    or (v:IsA("Model") and v:FindFirstChildOfClass("Humanoid")) then
+                                    cat = "minion"
+                                end
+                                if cat and not IGNORED_NAMES[v.Name] then
+                                    harvestedCategory[v.Name] = cat
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+-- deferred so harvesting never delays the UI
+task.spawn(function()
+    task.wait(1.5)
+    pcall(harvestConfigNames)
+end)
+
+-- nice names for the things we know about
+local KNOWN_LABELS = {
+    FakeGenerator          = "Fake Generator",
+    noliLaugh              = "Noli Hallucination",
+    Sentry                 = "Sentry",
+    Dispenser              = "Dispenser",
+    TripwireHook           = "Tripwire",
+    ExplosionVFX           = "Subspace Explosion",
+    ElliotScooter          = "Elliot Scooter",
+    CrystalShield          = "Jane Crystal",
+    CrystalTemplate        = "Jane Crystal",
+    HumanoidRootProjectile = "c00lkidd Projectile",
+    BulbProjectile         = "Seeker Bulb Projectile",
+    BloodOrb               = "Sixer Blood Orb",
+    Bats                   = "Nosferatu Bats",
+    Voidstar               = "Noli Nova",
+    WindSlashProjectile    = "Brimstone Slash",
+    FailProjectile         = "Chance Projectile",
+    Spike                  = "John Doe Spikes",
+    Swords                 = "1x Swords",
+    CataclysmExplode       = "Nosferatu Cataclysm",
+    PuddleRootTemplate     = "Nosferatu Puddle",
+    MassInfection          = "Mass Infection",
+    Entanglement           = "Entanglement",
+    RitualMarker           = "Ritual Marker",
+    GhostFire              = "Ritual Dagger",
+    S8VFX                  = "Veeronica VFX",
+    Vandalism_PRESET       = "Vandalism Zone",
+    ZonePole               = "Vandalism Pole",
+    PizzaDeliveryRig       = "c00lkidd Pizza",
+}
+
+-- keyword fallbacks, checked in this order
+local KEYWORD_CATEGORY = {
+    { "projectile",  "projectile" },
+    { "entangle",    "projectile" },
+    { "massinfection", "projectile" },
+    { "slash",       "projectile" },
+    { "infection",   "projectile" },
+    { "sentry",      "build" },
+    { "dispenser",   "build" },
+    { "tripwire",    "build" },
+    { "turret",      "build" },
+    { "crystal",     "build" },
+    { "scooter",     "build" },
+    { "zombie",      "minion" },
+    { "mafia",       "minion" },
+    { "pizza",       "minion" },
+    { "minion",      "minion" },
+    { "summon",      "minion" },
+    { "clone",       "minion" },
+}
+
+local function getHumanoid(inst)
+    if inst and inst:IsA("Model") then
+        local ok, h = pcall(function() return inst:FindFirstChildOfClass("Humanoid") end)
+        if ok then return h end
+    end
+    return nil
+end
+
+local function getRoot(inst)
+    if not inst then return nil end
+    if inst:IsA("BasePart") then return inst end
+    if inst:IsA("Tool") then
+        return inst:FindFirstChild("Handle") or inst:FindFirstChildWhichIsA("BasePart", true)
+    end
+    if inst:IsA("Folder") then
+        return inst:FindFirstChildWhichIsA("BasePart", true)
+    end
+    if inst:IsA("Model") then
+        return inst.PrimaryPart
+            or inst:FindFirstChild("HumanoidRootPart")
+            or inst:FindFirstChildWhichIsA("BasePart")
+    end
+    return nil
+end
+
+local function playerLabel(ch)
+    local disp = ch:GetAttribute("ActorDisplayName")
+    local skin = ch:GetAttribute("SkinNameDisplay")
+    local user = ch:GetAttribute("Username")
+    local name = tostring(disp or skin or user or ch.Name)
+    if skin and tostring(skin) ~= "" and tostring(skin) ~= name then
+        name = name .. " (" .. tostring(skin) .. ")"
+    end
+    return name
+end
+
+-- item names come straight from the game's item assets
+local itemNames = {}
+local ITEM_FALLBACK = {
+    "AmazingShrinkingElixir", "AssaultRifle", "Bandages", "Bloxiade",
+    "BloxyCola", "BloxyColaTest", "Broadsword", "CandyCane", "Cookie",
+    "DecoyDrink", "Epicsauce", "FakeBloxyCola", "FakeMedkit", "Flashlight",
+    "Fruit", "Ghostburger", "GigantoPotion", "Glock", "GoldenCandyCane",
+    "GravityGun", "Medkit", "Slateskin", "Snowball", "SprayBottle",
+    "StarbloxLatte", "WitchesBrew", "XmasLauncher",
+}
+local function refreshItemNames()
+    itemNames = {}
+    local assets = ReplicatedStorage:FindFirstChild("Assets")
+    local items = assets and assets:FindFirstChild("Items")
+    if items then
+        for _, c in ipairs(items:GetChildren()) do
+            itemNames[c.Name] = true
+        end
+    end
+    if next(itemNames) == nil then
+        for _, n in ipairs(ITEM_FALLBACK) do itemNames[n] = true end
+    end
+end
+refreshItemNames()
+
+local function itemList()
+    local t = {}
+    for n in pairs(itemNames) do t[#t + 1] = n end
+    table.sort(t)
+    return t
+end
+
+local function itemAllowed(name)
+    local sel = ESPCfg.itemSet
+    if not sel or next(sel) == nil then return true end
+    return sel[name] == true
+end
+
+local function classifyDynamic(inst)
+    if not inst or not inst.Parent then return nil end
+    -- never pick up lobby decorations
+    if inst:FindFirstAncestor("Lobby") then return nil end
+
+    local n = inst.Name
+    local low = string.lower(n)
+
+    if IGNORED_NAMES[n] then return nil end
+
+    local function labelFor(cat)
+        return KNOWN_LABELS[n] or n
+    end
+
+    local function minionResult()
+        local team = inst:GetAttribute("Team")
+        local prefix = "Minion"
+        if team == "Killers" then prefix = "Killer Minion"
+        elseif team == "Survivors" then prefix = "Survivor Minion" end
+        return "minion", C.minion, prefix .. ": " .. (KNOWN_LABELS[n] or n)
+    end
+
+    -- exact names we verified in-game
+    if PROJECTILE_NAMES[n] then
+        return "projectile", C.projectile, labelFor("projectile")
+    end
+    if NOLI_NAMES[n] then
+        return minionResult()
+    end
+    if BUILD_NAMES[n] then
+        return "build", C.build, labelFor("build")
+    end
+    if MINION_NAMES[n] then
+        return minionResult()
+    end
+
+    -- names harvested from the game's own killer/survivor Configs
+    local harvested = harvestedCategory[n]
+    if harvested == "projectile" then
+        return "projectile", C.projectile, labelFor("projectile")
+    elseif harvested == "build" then
+        return "build", C.build, labelFor("build")
+    elseif harvested == "minion" then
+        return minionResult()
+    end
+
+    -- keyword fallbacks so new/renamed abilities still show up
+    for _, entry in ipairs(KEYWORD_CATEGORY) do
+        if string.find(low, entry[1], 1, true) then
+            local cat = entry[2]
+            if cat == "minion" then return minionResult() end
+            local color = (cat == "projectile" and C.projectile) or C.build
+            return cat, color, KNOWN_LABELS[n] or n
+        end
+    end
+
+    -- any other humanoid that isn't a real player is a minion/NPC ability
+    local hum = getHumanoid(inst)
+    if hum and inst:GetAttribute("Team") ~= nil then
+        return minionResult()
+    end
+
+    return nil
+end
+
+-- dynamic ability objects are tracked by reference so they still render
+-- even if the game parents them deep in a folder or destroys them fast.
+local dynamicTracked = {}
+
+local function trackDynamic(inst)
+    if not inst or not inst.Parent then return end
+    if inst:FindFirstAncestor("Lobby") then return end
+    local playersFolder = workspace:FindFirstChild("Players")
+    if playersFolder and inst:IsDescendantOf(playersFolder) then return end
+    if dynamicTracked[inst] then return end
+    local cat = classifyDynamic(inst)
+    if cat then dynamicTracked[inst] = true end
+end
+
+connect(workspace.DescendantAdded, function(inst)
+    if unloaded or not ESPCfg.enabled then return end
+    trackDynamic(inst)
+end)
+
+-- drawing pool
+local pools = { text = {}, line = {}, square = {} }
+
+local function poolGet(kind, i)
+    local p = pools[kind]
+    local d = p[i]
+    if d then return d end
+    local ctor = (kind == "text" and "Text") or (kind == "line" and "Line") or "Square"
+    local ok, obj = pcall(function() return Drawing.new(ctor) end)
+    if not ok or not obj then return nil end
+    p[i] = obj
+    return obj
+end
+
+local function hideAll()
+    for _, kind in pairs(pools) do
+        for _, d in ipairs(kind) do
+            pcall(function() d.Visible = false end)
+        end
+    end
+end
+
+-- Roblox Highlight (glow/fill) support
+local highlights = {}
+
+local function clearHighlight(inst)
+    local h = highlights[inst]
+    if h then
+        highlights[inst] = nil
+        pcall(function() h:Destroy() end)
+    end
+end
+
+local function clearAllHighlights()
+    for inst in pairs(highlights) do
+        clearHighlight(inst)
+    end
+end
+
+local function ensureHighlight(inst, color)
+    local h = highlights[inst]
+    if h and h.Parent then
+        h.FillColor = color
+        h.OutlineColor = color
+        return
+    end
+    if h then highlights[inst] = nil end
+    local ok, obj = pcall(function()
+        local hl = Instance.new("Highlight")
+        hl.Name = "CHILL_ESP"
+        hl.FillColor = color
+        hl.OutlineColor = color
+        hl.FillTransparency = 0.55
+        hl.OutlineTransparency = 0.1
+        hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        hl.Adornee = inst
+        hl.Parent = workspace
+        return hl
+    end)
+    if ok and obj then
+        highlights[inst] = obj
+    end
+end
+
+local function projectBox(inst)
+    if not Camera then return nil end
+
+    -- characters: project head -> feet, then derive a perspective-correct
+    -- width. Accessories/tools/effects no longer inflate the box.
+    local hum = getHumanoid(inst)
+    if hum and inst:IsA("Model") then
+        local head = inst:FindFirstChild("Head")
+        local root = inst:FindFirstChild("HumanoidRootPart") or inst.PrimaryPart
+        if head and root and head:IsA("BasePart") and root:IsA("BasePart") then
+            local top = Camera:WorldToViewportPoint(head.Position + Vector3.new(0, 0.6, 0))
+            local bottom = Camera:WorldToViewportPoint(root.Position - Vector3.new(0, 2.9, 0))
+            if top.Z > 0 and bottom.Z > 0 then
+                local height = math.abs(bottom.Y - top.Y)
+                if height >= 8 then
+                    local width = math.clamp(height * 0.55, 6, 900)
+                    local cx = (top.X + bottom.X) * 0.5
+                    local minY = math.min(top.Y, bottom.Y)
+                    return {
+                        minX = cx - width * 0.5,
+                        maxX = cx + width * 0.5,
+                        minY = minY,
+                        maxY = minY + height,
+                    }
+                end
+            end
+            return nil
+        end
+    end
+
+    -- everything else: use the primary part only, never the whole model
+    local part
+    if inst:IsA("BasePart") then
+        part = inst
+    else
+        part = getRoot(inst)
+    end
+    if not part or not part:IsA("BasePart") then return nil end
+
+    local cf, size = part.CFrame, part.Size
+    local minX, minY, maxX, maxY
+    local behind = false
+    for ix = -1, 1, 2 do
+        for iy = -1, 1, 2 do
+            for iz = -1, 1, 2 do
+                local world = (cf * CFrame.new(ix * size.X * 0.5, iy * size.Y * 0.5, iz * size.Z * 0.5)).Position
+                local v = Camera:WorldToViewportPoint(world)
+                if v.Z <= 0 then
+                    behind = true
+                else
+                    minX = math.min(minX or v.X, v.X)
+                    minY = math.min(minY or v.Y, v.Y)
+                    maxX = math.max(maxX or v.X, v.X)
+                    maxY = math.max(maxY or v.Y, v.Y)
+                end
+            end
+        end
+    end
+    -- skip the whole box when any corner is behind the camera, otherwise the
+    -- rectangle stretches across the screen
+    if not minX or behind then return nil end
+    if maxX - minX < 3 or maxY - minY < 3 then return nil end
+    return { minX = minX, minY = minY, maxX = maxX, maxY = maxY }
+end
+
+-- returns a flat list of { inst, label, color, hum }
+local function scanTargets()
+    local list = {}
+    local function add(inst, label, color, hum, cat)
+        if not (inst and inst.Parent) then return end
+        -- never draw dead, downed or ragdolled entities
+        if inst:GetAttribute("Ragdolling") or inst:GetAttribute("Ragdoll")
+            or inst:GetAttribute("Dead") or inst:GetAttribute("IsDead") then
+            return
+        end
+        local h = hum or getHumanoid(inst)
+        if h then
+            if h.Health <= 0 then return end
+            local ok, state = pcall(function() return h:GetState() end)
+            if ok and (state == Enum.HumanoidStateType.Dead
+                or state == Enum.HumanoidStateType.Ragdoll) then
+                return
+            end
+            -- the game also flags deaths/knockdowns with attributes
+            if h:GetAttribute("Dead") or h:GetAttribute("Ragdolling") then return end
+        end
+        table.insert(list, { inst = inst, label = label, color = color, hum = h, cat = cat })
+    end
+
+    local myChar = LocalPlayer.Character
+    local pf = workspace:FindFirstChild("Players")
+
+    -- players
+    if pf then
+        local kf = pf:FindFirstChild("Killers")
+        if kf and ESPCfg.killer then
+            for _, ch in ipairs(kf:GetChildren()) do
+                if ch ~= myChar then
+                    add(ch, playerLabel(ch), C.killer, getHumanoid(ch), "killer")
+                end
+            end
+        end
+
+        local sf = pf:FindFirstChild("Survivors")
+        if sf and ESPCfg.survivors then
+            for _, ch in ipairs(sf:GetChildren()) do
+                if ch ~= myChar then
+                    add(ch, playerLabel(ch), C.survivor, getHumanoid(ch), "survivors")
+                end
+            end
+        end
+
+        if ESPCfg.spectators then
+            local sp = pf:FindFirstChild("Spectating")
+            if sp then
+                for _, ch in ipairs(sp:GetChildren()) do
+                    add(ch, "Spectator: " .. playerLabel(ch), C.spectator, getHumanoid(ch), "spectators")
+                end
+            end
+        end
+    end
+
+    local mapIngame = workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("Ingame")
+    local map = mapIngame and mapIngame:FindFirstChild("Map")
+
+    -- dynamic objects: minions, ability objects, projectiles
+    -- (tracked from anywhere in Workspace + backfilled with shallow scans)
+    local function collectDynamic(container)
+        if not container then return end
+        for _, ch in ipairs(container:GetChildren()) do
+            if ch.Name ~= "Map" then
+                trackDynamic(ch)
+            end
+        end
+    end
+
+    collectDynamic(mapIngame)
+    collectDynamic(workspace)
+    if mapIngame then
+        for _, ch in ipairs(mapIngame:GetChildren()) do
+            if ch:IsA("Folder") and not string.find(ch.Name, "Respawn", 1, true) then
+                collectDynamic(ch)
+            end
+        end
+    end
+
+    for inst in pairs(dynamicTracked) do
+        if not inst.Parent then
+            dynamicTracked[inst] = nil
+        elseif inst.Parent ~= map then
+            local cat, color, label = classifyDynamic(inst)
+            if cat then
+                local allowed =
+                    (cat == "minion" and ESPCfg.minions)
+                    or (cat == "build" and ESPCfg.builds)
+                    or (cat == "projectile" and ESPCfg.projectiles)
+                if allowed then
+                    add(inst, label, color, getHumanoid(inst), cat)
+                end
+            end
+        end
+    end
+
+    -- map contents: generators, items, graffiti, money
+    if map then
+        for _, ch in ipairs(map:GetChildren()) do
+            local n = ch.Name
+            if (n == "Generator" or n == "FakeGenerator") and ESPCfg.generators then
+                local lbl = (n == "FakeGenerator") and "Fake Generator" or "Generator"
+                local prog = ch:FindFirstChild("Progress")
+                if prog and prog:IsA("ValueBase") then
+                    local v = tonumber(prog.Value)
+                    if v then
+                        if v <= 1 then v = v * 100 end
+                        lbl = lbl .. " " .. tostring(math.floor(v)) .. "%"
+                    end
+                end
+                add(ch, lbl, C.generator, nil, "generators")
+            elseif itemNames[n] and ESPCfg.items and itemAllowed(n) then
+                add(ch, "Item: " .. n, C.item, nil, "items")
+            end
+        end
+
+        -- gate reward items
+        local gr = map:FindFirstChild("GateRewards")
+        if gr and ESPCfg.items then
+            for _, ch in ipairs(gr:GetChildren()) do
+                if itemNames[ch.Name] and itemAllowed(ch.Name) then
+                    add(ch, "Item: " .. ch.Name, C.item, nil, "items")
+                end
+            end
+        end
+
+        if ESPCfg.graffiti then
+            local g = map:FindFirstChild("Graffiti")
+            if g then
+                for _, ch in ipairs(g:GetChildren()) do
+                    add(ch, "Graffiti", C.objective, nil, "graffiti")
+                end
+            end
+        end
+    end
+
+    -- carried items (children of player characters)
+    if ESPCfg.carried and pf then
+        for _, folderName in ipairs({ "Survivors", "Killers" }) do
+            local f = pf:FindFirstChild(folderName)
+            if f then
+                for _, ch in ipairs(f:GetChildren()) do
+                    for _, item in ipairs(ch:GetChildren()) do
+                        if itemNames[item.Name] and itemAllowed(item.Name)
+                            and (item:IsA("BasePart") or item:IsA("Model") or item:IsA("Tool")) then
+                            add(item, "Carried: " .. item.Name, C.item, nil, "carried")
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return list
+end
+
+local currentTargets = {}
+local lastScan = 0
+local renderWarned = false
+
+local function renderESP()
+    if not hasDrawing then return end
+    if not Camera or not Camera.Parent then Camera = workspace.CurrentCamera end
+    if not Camera then return end
+
+    if not ESPCfg.enabled then
+        clearAllHighlights()
+        hideAll()
+        return
+    end
+
+    local vp = Camera.ViewportSize
+    local origin = Vector2.new(vp.X * 0.5, vp.Y)
+    local ti, li, si = 0, 0, 0
+    local usedHL = {}
+
+    for _, t in ipairs(currentTargets) do
+        local inst = t.inst
+        if inst and inst.Parent then
+            local root = getRoot(inst)
+            local pos = root and root.Position
+            if pos then
+                local dist = (Camera.CFrame.Position - pos).Magnitude
+                if dist <= ESPCfg.maxDist then
+                    local sp = Camera:WorldToViewportPoint(pos)
+                    if sp.Z > 0 then
+                        local cx, cy = sp.X, sp.Y
+                        local cat = t.cat or "items"
+                        if cx > -150 and cx < vp.X + 150 and cy > -150 and cy < vp.Y + 150 then
+                            local topY = cy
+
+                            if styleOn(cat, "boxes") then
+                                local b = projectBox(inst)
+                                if b and b.maxX > b.minX and b.maxY > b.minY then
+                                    si = si + 1
+                                    local sq = poolGet("square", si)
+                                    if sq then
+                                        sq.Visible = true
+                                        sq.Color = t.color
+                                        sq.Thickness = 1
+                                        sq.Filled = false
+                                        sq.Transparency = 1
+                                        sq.Position = Vector2.new(b.minX, b.minY)
+                                        sq.Size = Vector2.new(b.maxX - b.minX, b.maxY - b.minY)
+                                    end
+                                    topY = b.minY
+                                end
+                            end
+
+                            if styleOn(cat, "tracers") then
+                                li = li + 1
+                                local ln = poolGet("line", li)
+                                if ln then
+                                    ln.Visible = true
+                                    ln.Color = t.color
+                                    ln.Thickness = 1
+                                    ln.Transparency = 0.4
+                                    ln.From = origin
+                                    ln.To = Vector2.new(cx, cy)
+                                end
+                            end
+
+                            if styleOn(cat, "names") then
+                                local txt = t.label
+                                if styleOn(cat, "health") and t.hum then
+                                    local hp = math.floor(tonumber(t.hum.Health) or 0)
+                                    local mhp = math.floor(tonumber(t.hum.MaxHealth) or 0)
+                                    txt = txt .. " [" .. hp .. "/" .. mhp .. "]"
+                                end
+                                if styleOn(cat, "distances") then
+                                    txt = txt .. " [" .. math.floor(dist) .. "m]"
+                                end
+                                ti = ti + 1
+                                local tx = poolGet("text", ti)
+                                if tx then
+                                    tx.Visible = true
+                                    tx.Text = txt
+                                    tx.Color = t.color
+                                    tx.Size = 13
+                                    tx.Center = true
+                                    tx.Outline = true
+                                    tx.OutlineColor = Color3.new(0, 0, 0)
+                                    tx.Position = Vector2.new(cx, topY - 14)
+                                    tx.Transparency = 1
+                                end
+                            end
+
+                            if styleOn(cat, "highlight")
+                                and (inst:IsA("Model") or inst:IsA("BasePart")) then
+                                ensureHighlight(inst, t.color)
+                                usedHL[inst] = true
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    for inst in pairs(highlights) do
+        if not usedHL[inst] then clearHighlight(inst) end
+    end
+
+    for i = ti + 1, #pools.text do pcall(function() pools.text[i].Visible = false end) end
+    for i = li + 1, #pools.line do pcall(function() pools.line[i].Visible = false end) end
+    for i = si + 1, #pools.square do pcall(function() pools.square[i].Visible = false end) end
+end
+
+local function tickESP()
+    if unloaded or not hasDrawing then return end
+
+    local now = os.clock()
+    if now - lastScan >= 0.2 then
+        lastScan = now
+        local ok, list = pcall(scanTargets)
+        if ok and type(list) == "table" then
+            currentTargets = list
+        end
+    end
+
+    local ok, err = pcall(renderESP)
+    if not ok and not renderWarned then
+        renderWarned = true
+        notify("ESP error: " .. tostring(err), 6)
+    end
+end
+
+connect(RunService.RenderStepped, tickESP)
+
+onCleanup(function()
+    for _, kind in pairs(pools) do
+        for i = #kind, 1, -1 do
+            local d = kind[i]
+            kind[i] = nil
+            pcall(function() d:Remove() end)
+        end
+    end
+    clearAllHighlights()
+    fovGeneration = fovGeneration + 1
+    local fovObj = getFOVSetting()
+    if fovObj and fovObj:IsA("NumberValue") then
+        fovObj.Value = originalFOVMultiplier or (originalFOV / 70)
+    end
+end)
+
+------------------------------------------------------------
+-- BUILD UI
+------------------------------------------------------------
+local function addGroup(tab, side, name, icon)
+    if tab.AddGroupbox then
+        local ok, box = pcall(function() return tab:AddGroupbox({ Side = side, Name = name, IconName = icon }) end)
+        if ok and box then return box end
+    end
+    if side == "Left" then return tab:AddLeftGroupbox(name, icon) end
+    return tab:AddRightGroupbox(name, icon)
+end
+
+local function addEspToggle(box, id, text, default, key)
+    box:AddToggle(id, {
+        Text = text,
+        Default = default == true,
+        Callback = function(state)
+            ESPCfg[key] = state == true
+        end,
+    })
+end
+
+local STYLE_MAP = {
+    Boxes     = "boxes",
+    Tracers   = "tracers",
+    Names     = "names",
+    Distance  = "distances",
+    Health    = "health",
+    Highlight = "highlight",
+}
+
+-- one display picker per category so each ESP type can have its own
+-- box/tracer/name/distance/health/highlight settings
+local function addStyleDropdown(box, cat, label)
+    box:AddDropdown("FS_ESP_Style_" .. cat, {
+        Text = "Display: " .. label,
+        Values = { "Boxes", "Tracers", "Names", "Distance", "Health", "Highlight" },
+        Multi = true,
+        Default = {
+            Boxes = true, Tracers = true, Names = true,
+            Distance = true, Health = true,
+        },
+        MaxVisibleDropdownItems = 6,
+        Callback = function(sel)
+            local s = {}
+            for name, on in pairs(sel or {}) do
+                local key = STYLE_MAP[name]
+                if on and key then s[key] = true end
+            end
+            ESPCfg.style[cat] = s
+        end,
+    })
+end
+
+local function buildUI()
+    -- Remove a Forsaken window left behind by an earlier copy that never
+    -- same ScreenGui name and must keep their UI.
+    pcall(function()
+        local parent = (gethui and gethui()) or game:GetService("CoreGui")
+        for _, d in ipairs(parent:GetDescendants()) do
+            if d:IsA("ScreenGui") and d.Name == "Chillui" then
+                local ours = false
+                for _, t in ipairs(d:GetDescendants()) do
+                    if t:IsA("TextLabel") and t.Text == "ChillHub Forsaken" then
+                        ours = true
+                        break
+                    end
+                end
+                if ours then d:Destroy() end
+            end
+        end
+    end)
+
+    -- Skip the library's mode-picker splash: it blocks inside CreateWindow
+    -- until someone clicks a card, which leaves the hub stuck on load.
+    -- Lite matches the window the hub has always opened with.
+    local Window = Library:CreateWindow({
+        Title      = "ChillHub Forsaken",
+        Footer     = "Forsaken",
+        NotifySide = "Right",
+        SkipSplash = true,
+        Mode       = "Lite",
+    })
+
+    pcall(function() Library:SetTheme("Midnight") end)
+    pcall(function() Library:SetAccent(Color3.fromRGB(230, 70, 70)) end)
+
+    local PlayerTab    = Window:AddTab("Player",     "user")
+    local AutoBlockTab = Window:AddTab("AutoBlock",  "shield")
+    local AntiTab      = Window:AddTab("Anti",       "shield-check")
+    local EspTab       = Window:AddTab("ESP",        "eye")
+    local QolTab       = Window:AddTab("QoL",        "sparkles")
+    local SettingsTab  = Window:AddTab("Settings",   "settings")
+
+    ------------------------------------------------------------
+    -- PLAYER TAB
+    ------------------------------------------------------------
+    local staminaBox = addGroup(PlayerTab, "Left", "Stamina", "battery-charging")
+    staminaBox:AddToggle("FS_InfStamina", {
+        Text    = "Infinite Stamina",
+        Default = false,
+        Tooltip = "Keeps stamina full so you can sprint forever as Survivor or Killer.",
+        Callback = function(state)
+            setInfiniteStamina(state)
+        end,
+    })
+    staminaBox:AddLabel({
+        Text = "Run forever: stamina never drains while this is on.",
+        DoesWrap = true,
+    })
+
+    local speedBox = addGroup(PlayerTab, "Left", "Speed", "gauge")
+    speedBox:AddToggle("FS_Speed_Enabled", {
+        Text    = "Enable Speed Changer",
+        Default = false,
+        Tooltip = "Overrides your walk and run speed. Your game sprint key still switches between the two values.",
+        Callback = function(state)
+            setSpeedEnabled(state)
+        end,
+    })
+    local walkSlider = speedBox:AddSlider("FS_WalkSpeed", {
+        Text     = "Walk Speed",
+        Min      = 8,
+        Max      = 40,
+        Default  = 16,
+        Rounding = 0,
+        Suffix   = " studs/s",
+    })
+    if walkSlider and walkSlider.OnChanged then
+        walkSlider:OnChanged(function(value)
+            SpeedCfg.walk = tonumber(value) or 16
+            if SpeedCfg.enabled then speedTick() end
+        end)
+        SpeedCfg.walk = tonumber(walkSlider.Value) or 16
+    end
+    local runSlider = speedBox:AddSlider("FS_RunSpeed", {
+        Text     = "Run Speed",
+        Min      = 16,
+        Max      = 80,
+        Default  = 26,
+        Rounding = 0,
+        Suffix   = " studs/s",
+    })
+    if runSlider and runSlider.OnChanged then
+        runSlider:OnChanged(function(value)
+            SpeedCfg.run = tonumber(value) or 26
+            if SpeedCfg.enabled then speedTick() end
+        end)
+        SpeedCfg.run = tonumber(runSlider.Value) or 26
+    end
+    -- Chillui restores toggle values on reload without firing the callback
+    SpeedCfg.enabled = isOn("FS_Speed_Enabled")
+    if SpeedCfg.enabled then
+        task.defer(speedTick)
+    end
+    speedBox:AddLabel({
+        Text = "Walk speed applies while standing/walking; Run speed while sprinting. Slows and buffs still scale on top.",
+        DoesWrap = true,
+    })
+
+    ------------------------------------------------------------
+    -- AUTO BLOCK TAB
+    ------------------------------------------------------------
+    local blockBox = addGroup(AutoBlockTab, "Left", "Auto Block", "shield")
+    blockBox:AddToggle("FS_AutoBlock", {
+        Text    = "Auto Block (Guest)",
+        Default = false,
+        Tooltip = "Automatically uses Guest 1337's Block when a killer starts a basic attack nearby.",
+        Callback = function(state)
+            AutoBlock.enabled = state == true
+        end,
+    })
+    local blockRadiusSlider = blockBox:AddSlider("FS_AutoBlockRadius", {
+        Text     = "Trigger Radius",
+        Min      = 1,
+        Max      = 20,
+        Default  = 12,
+        Rounding = 0,
+    })
+    if blockRadiusSlider and blockRadiusSlider.OnChanged then
+        blockRadiusSlider:OnChanged(function(value)
+            AutoBlock.radius = tonumber(value) or 12
+        end)
+
+        -- The previous build capped this at 8, which is shorter than a
+        -- killer's basic-attack reach. Lift any saved 1-8 value into
+        -- the new range so Auto Block actually reaches the attack.
+        local restoredRadius = tonumber(blockRadiusSlider.Value)
+        if restoredRadius and restoredRadius <= 8 then
+            blockRadiusSlider:SetValue(14)
+        else
+            AutoBlock.radius = restoredRadius or 12
+        end
+    end
+    blockBox:AddToggle("FS_AutoBlockShowRadius", {
+        Text    = "Show Radius Visualizer",
+        Default = true,
+        Tooltip = "Shows the orange trigger circle around killers (visual only).",
+        Callback = function(state)
+            AutoBlock.showRadius = state == true
+            if not AutoBlock.showRadius then clearRings() end
+        end,
+    })
+    -- Chillui restores toggle values from getgenv on reload without
+    -- firing the callback, so sync the live state manually.
+    AutoBlock.enabled = isOn("FS_AutoBlock")
+    do
+        local t = Toggles["FS_AutoBlockShowRadius"]
+        AutoBlock.showRadius = (t == nil) and true or (t.Value == true)
+    end
+    blockBox:AddLabel({
+        Text = "Only active as Guest 1337. Fires Block the moment a killer M1 animation starts while you are inside the orange circle around them (1-20 studs). It never moves you.",
+        DoesWrap = true,
+    })
+
+    local followBox = addGroup(AutoBlockTab, "Right", "After A Successful Block", "camera")
+    followBox:AddToggle("FS_BlockCam", {
+        Text    = "Lock Camera On Killer",
+        Default = true,
+        Tooltip = "When a Block actually lands, snaps the camera onto the killer that attacked you.",
+        Callback = function(state)
+            AutoBlock.lock = state == true
+        end,
+    })
+    followBox:AddToggle("FS_BlockPunch", {
+        Text    = "Auto Punch After Block",
+        Default = true,
+        Tooltip = "Faces the killer and uses Guest's Punch right after a successful Block. The game turns it into a Parry while the block is active.",
+        Callback = function(state)
+            AutoBlock.punch = state == true
+        end,
+    })
+    local holdSlider = followBox:AddSlider("FS_BlockHold", {
+        Text     = "Camera Lock Time",
+        Min      = 0.3,
+        Max      = 2,
+        Default  = 0.9,
+        Rounding = 1,
+        Suffix   = "s",
+    })
+    if holdSlider and holdSlider.OnChanged then
+        holdSlider:OnChanged(function(value)
+            AutoBlock.hold = tonumber(value) or 0.9
+        end)
+        AutoBlock.hold = tonumber(holdSlider.Value) or 0.9
+    end
+    AutoBlock.lock = isOn("FS_BlockCam")
+    AutoBlock.punch = isOn("FS_BlockPunch")
+    followBox:AddLabel({
+        Text = "A landed Block briefly locks your body (and camera, if enabled) toward the killer and punches, even with shiftlock on; the camera restores itself on its own.",
+        DoesWrap = true,
+    })
+
+    local infoBox = addGroup(PlayerTab, "Right", "Information", "info")
+    infoBox:AddLabel({
+        Text = "Infinite Stamina pins your stamina bar at maximum and shows ∞. Speed Changer overrides walk/run studs/s (sprint key still switches). Both survive respawns while enabled.",
+        DoesWrap = true,
+    })
+
+    local cameraBox = addGroup(PlayerTab, "Right", "Camera", "camera")
+    local fovSlider = cameraBox:AddSlider("FS_FOV", {
+        Text     = "Field of View",
+        Min      = 70,
+        Max      = 120,
+        Default  = math.floor(originalFOV + 0.5),
+        Rounding = 0,
+    })
+    if fovSlider and fovSlider.OnChanged then
+        fovSlider:OnChanged(function(value)
+            local n = tonumber(value)
+            if n then
+                fovValue = n
+                applyFOV(n)
+            end
+        end)
+        -- apply the restored/default value immediately
+        local restored = tonumber(fovSlider.Value)
+        if restored then
+            fovValue = restored
+            applyFOV(restored)
+        end
+    end
+    cameraBox:AddLabel({
+        Text = "70-120. Your original FOV is restored when the script unloads.",
+        DoesWrap = true,
+    })
+
+    ------------------------------------------------------------
+    -- ANTI TAB (visual/screen effects only, no master toggle)
+    ------------------------------------------------------------
+    local visualBox = addGroup(AntiTab, "Left", "Visual Screen Effects", "eye-off")
+    visualBox:AddLabel({
+        Text = "Only screen/visual effects. No damage, stat, or control-changing statuses are touched.",
+        DoesWrap = true,
+    })
+
+    local function addAntiToggle(name, text, tip)
+        local id = "FS_Anti_" .. name
+        visualBox:AddToggle(id, {
+            Text    = text or ("Anti " .. name),
+            Default = false,
+            Tooltip = tip,
+            Callback = function(state)
+                AntiCfg[name] = state == true
+                applyAnti()
+            end,
+        })
+        AntiCfg[name] = isOn(id)
+    end
+
+    addAntiToggle("Blindness", "Anti Blindness", "Removes the Blindness blur/flash effect.")
+    addAntiToggle("Nausea", "Anti Nausea", "Stops the Nausea camera distortion/shake.")
+    addAntiToggle("Subspaced", "Anti Subspaced", "Removes the Subspace pink vignette/blur/contrast/overlay.")
+    addAntiToggle("Glitched", "Anti Glitched (UI)", "Removes the Glitched health/stamina bar glitch overlay.")
+    addAntiToggle("Hallucination", "Anti Hallucination", "Suppresses client-side hallucination visuals/sounds (server aura reveal cannot be blocked).")
+
+    local antiNoteBox = addGroup(AntiTab, "Right", "Notes", "info")
+    antiNoteBox:AddLabel({
+        Text = "Included: Blindness, Nausea, Subspaced, Glitched, Hallucination.\nExcluded on purpose: damage/stat/control effects (Burning, Poisoned, Slowness, Confusion, etc.).",
+        DoesWrap = true,
+    })
+    task.defer(applyAnti)
+
+    ------------------------------------------------------------
+    -- ESP TAB
+    ------------------------------------------------------------
+    local mainBox = addGroup(EspTab, "Left", "ESP", "eye")
+    addEspToggle(mainBox, "FS_ESP_Enabled", "Enable ESP", false, "enabled")
+    mainBox:AddLabel({
+        Text = "Boxes, tracers, names and distance for players, minions, abilities, projectiles, generators and items.",
+        DoesWrap = true,
+    })
+
+    local playersBox = addGroup(EspTab, "Left", "Players", "users")
+    addEspToggle(playersBox, "FS_ESP_Killer", "Killer", true, "killer")
+    addStyleDropdown(playersBox, "killer", "Killer")
+    addEspToggle(playersBox, "FS_ESP_Survivors", "Survivors", true, "survivors")
+    addStyleDropdown(playersBox, "survivors", "Survivors")
+    addEspToggle(playersBox, "FS_ESP_Spectators", "Spectators", false, "spectators")
+    addStyleDropdown(playersBox, "spectators", "Spectators")
+
+    local objBox = addGroup(EspTab, "Left", "Objectives", "list")
+    addEspToggle(objBox, "FS_ESP_Generators", "Generators", true, "generators")
+    addStyleDropdown(objBox, "generators", "Generators")
+    addEspToggle(objBox, "FS_ESP_Graffiti", "Graffiti Points", true, "graffiti")
+    addStyleDropdown(objBox, "graffiti", "Graffiti")
+
+    local itemsBox = addGroup(EspTab, "Left", "Items", "box")
+    addEspToggle(itemsBox, "FS_ESP_Items", "Item Pickups", true, "items")
+    addStyleDropdown(itemsBox, "items", "Items")
+    addEspToggle(itemsBox, "FS_ESP_Carried", "Carried Items", false, "carried")
+    addStyleDropdown(itemsBox, "carried", "Carried Items")
+    itemsBox:AddDropdown("FS_ESP_ItemPick", {
+        Text = "Items to show",
+        Values = itemList(),
+        Multi = true,
+        Searchable = true,
+        MaxVisibleDropdownItems = 10,
+        Callback = function(sel)
+            ESPCfg.itemSet = sel or {}
+        end,
+    })
+    itemsBox:AddLabel({
+        Text = "Nothing selected = every item.",
+        DoesWrap = true,
+    })
+
+    local abilBox = addGroup(EspTab, "Right", "Ability Objects", "crosshair")
+    addEspToggle(abilBox, "FS_ESP_Minions", "Killer Minions", true, "minions")
+    addStyleDropdown(abilBox, "minions", "Minions")
+    addEspToggle(abilBox, "FS_ESP_Builds", "Survivor Builds / Abilities", true, "builds")
+    addStyleDropdown(abilBox, "builds", "Survivor Builds")
+    addEspToggle(abilBox, "FS_ESP_Projectiles", "Killer Moves / Projectiles", true, "projectiles")
+    addStyleDropdown(abilBox, "projectiles", "Killer Moves")
+
+    local dispBox = addGroup(EspTab, "Right", "Display", "settings")
+    addEspToggle(dispBox, "FS_ESP_Boxes", "Boxes", true, "boxes")
+    addEspToggle(dispBox, "FS_ESP_Tracers", "Tracers", true, "tracers")
+    addEspToggle(dispBox, "FS_ESP_Names", "Names", true, "names")
+    addEspToggle(dispBox, "FS_ESP_Distance", "Distance", true, "distances")
+    addEspToggle(dispBox, "FS_ESP_Health", "Health", true, "health")
+    addEspToggle(dispBox, "FS_ESP_Highlight", "Highlight Models", false, "highlight")
+    dispBox:AddLabel({
+        Text = "Global defaults. Each category above can override these with its Display picker.",
+        DoesWrap = true,
+    })
+    local maxDistSlider = dispBox:AddSlider("FS_ESP_MaxDist", {
+        Text     = "Max Distance",
+        Min      = 50,
+        Max      = 5000,
+        Default  = 1000,
+        Rounding = 0,
+    })
+    if maxDistSlider and maxDistSlider.OnChanged then
+        maxDistSlider:OnChanged(function(value)
+            ESPCfg.maxDist = tonumber(value) or 1000
+        end)
+        ESPCfg.maxDist = tonumber(maxDistSlider.Value) or 1000
+    end
+
+    ------------------------------------------------------------
+    -- QOL TAB
+    ------------------------------------------------------------
+    local visualBox = addGroup(QolTab, "Left", "Visual / Performance", "sparkles")
+    visualBox:AddToggle("FS_QOL_Fullbright", {
+        Text    = "Fullbright",
+        Default = false,
+        Tooltip = "Brightens the world and removes fog/shadows so you can see clearly.",
+        Callback = function(state)
+            QOLCfg.fullbright = state == true
+            applyFullbright(state)
+        end,
+    })
+    visualBox:AddToggle("FS_QOL_LowQuality", {
+        Text    = "Low Quality",
+        Default = false,
+        Tooltip = "Disables post effects/atmosphere and lowers render quality for better FPS.",
+        Callback = function(state)
+            QOLCfg.lowQuality = state == true
+            applyLowQuality(state)
+        end,
+    })
+    visualBox:AddToggle("FS_QOL_AlwaysChat", {
+        Text    = "Always Show Chat",
+        Default = false,
+        Tooltip = "Forces the Roblox chat window to stay enabled.",
+        Callback = function(state)
+            applyAlwaysShowChat(state)
+        end,
+    })
+    -- sync restored toggle values (Chillui may restore without callbacks)
+    QOLCfg.fullbright = isOn("FS_QOL_Fullbright")
+    QOLCfg.lowQuality = isOn("FS_QOL_LowQuality")
+    QOLCfg.alwaysChat = isOn("FS_QOL_AlwaysChat")
+    if QOLCfg.fullbright then task.defer(function() applyFullbright(true) end) end
+    if QOLCfg.lowQuality then task.defer(function() applyLowQuality(true) end) end
+    if QOLCfg.alwaysChat then task.defer(function() applyAlwaysShowChat(true) end) end
+
+    local privacyBox = addGroup(QolTab, "Right", "Privacy / Account Info", "eye")
+    local lp = LocalPlayer
+    local display = ""
+    pcall(function() display = lp.DisplayName end)
+    local membership = "Unknown"
+    pcall(function() membership = tostring(lp.MembershipType.Name or lp.MembershipType) end)
+    local accountAge = 0
+    pcall(function() accountAge = tonumber(lp.AccountAge) or 0 end)
+    local locale = "Unknown"
+    pcall(function() locale = tostring(game:GetService("LocalizationService").RobloxLocaleId) end)
+    local country = "Unknown"
+    pcall(function() country = tostring(game:GetService("LocalizationService"):GetCountryRegionForPlayerAsync(lp)) end)
+
+    privacyBox:AddLabel({ Text = "Username: " .. tostring(lp.Name), DoesWrap = true })
+    privacyBox:AddLabel({ Text = "Display Name: " .. tostring(display), DoesWrap = true })
+    privacyBox:AddLabel({ Text = "UserId: " .. tostring(lp.UserId), DoesWrap = true })
+    privacyBox:AddLabel({ Text = "Account Age: " .. tostring(accountAge) .. " days", DoesWrap = true })
+    privacyBox:AddLabel({ Text = "Membership: " .. membership, DoesWrap = true })
+    privacyBox:AddLabel({ Text = "Locale: " .. locale, DoesWrap = true })
+    privacyBox:AddLabel({ Text = "Country/Region: " .. country, DoesWrap = true })
+    privacyBox:AddLabel({ Text = "Note: this is local info visible to your client.", DoesWrap = true })
+
+    ------------------------------------------------------------
+    -- SETTINGS TAB
+    ------------------------------------------------------------
+    -- Chillui built-in Appearance / Menu / Configs (save, load, delete)
+    Library:BuildSettings(SettingsTab)
+end
+
+local okBuild, buildErr = xpcall(buildUI, function(e) return tostring(e).."\n"..debug.traceback() end)
+if not okBuild then
+    warn("[Forsaken] UI build failed:", buildErr)
+    pcall(function() Library:Notify("Forsaken failed to build. Check the console (F9).", 6) end)
+    return
+end
+
+if not hasDrawing then
+    notify("ESP needs executor Drawing support. Everything else works.", 6)
+else
+    notify("ChillHub Forsaken loaded (Stamina + Speed + Auto Block + Anti + ESP + QoL)", 5)
+end
+
+Library:OnUnload(shutdown)
