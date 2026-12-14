@@ -2,13 +2,17 @@
 -- ChillHub Master Loader
 
 local SCRIPT_HUB = {
-    [18687417158] = "https://raw.githubusercontent.com/chillin-del/Chillhub/refs/heads/main/Forsaken", -- Forsaken
+    [18687417158] = "https://raw.githubusercontent.com/chillin-del/Chillhub/refs/heads/main/Foksaken", -- Forsaken
+    [83645629621104] = "https://raw.githubusercontent.com/chillin-del/Chillhub/refs/heads/main/Foksaken", -- Forsaken VC
+    [86454545238517] = "https://raw.githubusercontent.com/chillin-del/Chillhub/refs/heads/main/Foksaken", -- Forsaken VC
+    [106560117662077] = "https://raw.githubusercontent.com/chillin-del/Chillhub/refs/heads/main/Foksaken", -- Forsaken 2v12
+
     [10449761463] = "https://raw.githubusercontent.com/chillin-del/Chillhub/refs/heads/main/tsb", -- TSB
     [131048399685555] = "https://raw.githubusercontent.com/chillin-del/Chillhub/refs/heads/main/tsb", -- TSB VC Servers
     [9015014224] = "https://raw.githubusercontent.com/chillin-del/Chillhub/refs/heads/main/Slap%20battles", -- Slap Battles
     [6403373529] = "https://raw.githubusercontent.com/chillin-del/Chillhub/refs/heads/main/Slap%20battles", -- Slap Battles VC
     [11520107397] = "https://raw.githubusercontent.com/chillin-del/Chillhub/refs/heads/main/Slap%20battles", -- Slap Battles Randomizer
-    [6447798030] = "", -- Funky Friday MATINENCE 
+    [6447798030] = "", -- Funky Friday MAINTENANCE
     [71895508397153] = "https://raw.githubusercontent.com/chillin-del/Chillhub/refs/heads/main/Die%20of%20death", -- Die of Death
 }
 
