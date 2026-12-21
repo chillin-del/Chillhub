@@ -1437,6 +1437,34 @@ local ICON_GLYPHS = {
 	activity = "◷", sliders = "⚙", layers = "▤", terminal = "⌘",
 	gamepad = "◎", mouse = "◉", keyboard = "⌨", file = "▤", database = "▤",
 	download = "▾", upload = "▴", power = "⏻", flame = "✦", droplet = "◐",
+	-- Lucide / Obsidian icon-name aliases so ported scripts get real glyphs
+	-- instead of the "◆" fallback.
+	tornado = "◍", ["party-popper"] = "✦", megaphone = "◍", ["refresh-cw"] = "↻",
+	["rotate-cw"] = "↻", ["rotate-ccw"] = "↺", ["repeat"] = "↻", shuffle = "⇄",
+	monitor = "▣", ["tv"] = "▣", gauge = "◷", timer = "◷", navigation = "◎",
+	compass = "◎", crosshair = "◎", ["locate-fixed"] = "◎", ["map-pin"] = "◎",
+	map = "▧", ["arrow-up"] = "▲", ["arrow-down"] = "▼", ["arrow-left"] = "◀",
+	["arrow-right"] = "▶", ["arrow-up-down"] = "↕", ghost = "◌", ["eye-off"] = "◉",
+	plane = "▲", send = "▶", link = "∞", unlink = "∞", ["external-link"] = "↗",
+	video = "▶", ["gamepad-2"] = "◎", smile = "☺", sun = "☀", moon = "◐",
+	snowflake = "✦", server = "▤", cloud = "◍", wifi = "◍", signal = "▮",
+	battery = "▮", menu = "☰", filter = "▾", ["sliders-horizontal"] = "⚙",
+	["toggle-left"] = "◐", ["toggle-right"] = "◑", ["log-out"] = "⏻",
+	unlock = "⚿", wand = "✦", ["wand-2"] = "✦", gift = "✦", trophy = "★",
+	candy = "✦", apple = "◉", hand = "✚", coffee = "◐",
+	medal = "★", crown = "★", gem = "◆", coins = "◉", ["dollar-sign"] = "$",
+	["shopping-cart"] = "▤", backpack = "▤", briefcase = "▤", hammer = "✚",
+	dumbbell = "✚", bell = "♪", ["message-circle"] = "◍", mail = "▧",
+	phone = "◉", share = "↗", copy = "▤", clipboard = "▤", scissors = "✕",
+	paperclip = "▤", pencil = "✎", edit = "✎", eraser = "✕", brush = "✎",
+	["paint-brush"] = "✎", pipette = "◐", ruler = "▤", calculator = "▣",
+	rocket = "▲", archive = "▤", files = "▤", bug = "◆", ["hard-drive"] = "▣",
+	["layout-grid"] = "▦", grid = "▦", table = "▦", columns = "▥", type = "T",
+	book = "▤", ["book-open"] = "▤", ["file-text"] = "▤", ["shield-check"] = "◈",
+	["mouse-pointer"] = "◉", radar = "◎", triangle = "▲", square = "▣",
+	circle = "◉", diamond = "◆", ["more-horizontal"] = "⋯", ["more-vertical"] = "⋮",
+	["chevron-right"] = "▸", ["chevron-left"] = "◂", ["chevron-down"] = "▾",
+	["chevron-up"] = "▴", move = "✚", home2 = "⌂", ["log-in"] = "⏻",
 }
 
 local function MakeIcon(parent, icon, size, color, position)
@@ -2049,6 +2077,16 @@ function Library:Toggle(force)
 		end
 	end
 	State.root.Visible = not State.root.Visible
+	if State.mobileToggle then
+		local isOpen = State.root.Visible
+		local stroke = State.mobileToggle:FindFirstChildOfClass("UIStroke")
+		if stroke then
+			stroke.Transparency = isOpen and 0.45 or 0.15
+		end
+		Animate(State.mobileToggle, {
+			BackgroundTransparency = isOpen and 0.35 or 0.08,
+		}, 0.15)
+	end
 	if State.root.Visible then
 		self:BlockSound()
 	end
@@ -2332,6 +2370,68 @@ function Library:CreateWindow(cfg)
 		Parent = root,
 	})
 
+	-- Mobile/open toggle: a small corner button so touch players can reopen the UI
+	-- after hiding it (no keyboard keybind needed). Parent is the ScreenGui so it
+	-- stays visible even when the main window is hidden.
+	local mobileToggle = Create("TextButton", {
+		Name = "MobileToggle",
+		AnchorPoint = Vector2.new(1, 1),
+		Size = UDim2.fromOffset(44, 44),
+		Position = UDim2.new(1, -14, 1, -14),
+		BackgroundColor3 = theme.Window,
+		BackgroundTransparency = 0.08,
+		BorderSizePixel = 0,
+		Text = "",
+		AutoButtonColor = false,
+		ZIndex = 100,
+		Parent = gui,
+	})
+	Corner(14, mobileToggle)
+	local mobileToggleStroke = Create("UIStroke", {
+		Color = self.Config.Accent,
+		Thickness = 1.5,
+		Transparency = 0.15,
+		Parent = mobileToggle,
+	})
+	Track("strokes", mobileToggleStroke)
+	Create("UIGradient", {
+		Rotation = 90,
+		Color = ColorSequence.new(self.Config.Accent, theme.Accent2),
+		Transparency = NumberSequence.new(0.82),
+		Parent = mobileToggle,
+	})
+	local mobileToggleIcon = MakeText("TextLabel", {
+		Name = "Icon",
+		BackgroundTransparency = 1,
+		Size = UDim2.fromScale(1, 1),
+		Text = "C",
+		TextSize = 18,
+		FontFace = FONTS.Fredoka,
+		TextColor3 = self.Config.Accent,
+		ZIndex = 101,
+		Parent = mobileToggle,
+	}, "accentTexts")
+	State.mobileToggle = mobileToggle
+
+	local function setMobileToggleOpenState(isOpen)
+		local targetTransparency = isOpen and 0.35 or 0.08
+		local iconText = isOpen and "C" or "C"
+		Animate(mobileToggle, { BackgroundTransparency = targetTransparency }, 0.15)
+		mobileToggleIcon.Text = iconText
+		mobileToggleStroke.Transparency = isOpen and 0.45 or 0.15
+	end
+
+	mobileToggle.MouseButton1Click:Connect(function()
+		self:Toggle()
+		setMobileToggleOpenState(State.root and State.root.Visible)
+	end)
+	mobileToggle.MouseEnter:Connect(function()
+		Animate(mobileToggle, { Size = UDim2.fromOffset(46, 46) }, 0.12)
+	end)
+	mobileToggle.MouseLeave:Connect(function()
+		Animate(mobileToggle, { Size = UDim2.fromOffset(44, 44) }, 0.12)
+	end)
+
 	local bgImage = Create("ImageLabel", {
 		Name = "BackdropImage",
 		Size = UDim2.fromScale(1, 1),
@@ -2564,7 +2664,7 @@ function Library:CreateWindow(cfg)
 		self:Toggle()
 		self:Notify({
 			Title = "Chillui hidden",
-			Description = "Use your menu keybind to show it again.",
+			Description = "Tap the corner C button or use your menu keybind to show it again.",
 			Time = 3,
 		})
 	end)
@@ -5991,6 +6091,7 @@ function Library:Unload()
 	end
 	State.gui = nil
 	State.root = nil
+	State.mobileToggle = nil
 	State.splashGui = nil
 	self.Window = nil
 	self.Unloaded = true
