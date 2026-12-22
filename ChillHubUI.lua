@@ -2373,6 +2373,7 @@ function Library:CreateWindow(cfg)
 	-- Mobile/open toggle: a small corner button so touch players can reopen the UI
 	-- after hiding it (no keyboard keybind needed). Parent is the ScreenGui so it
 	-- stays visible even when the main window is hidden.
+	-- Draggable + resizable for better mobile support.
 	local mobileToggle = Create("TextButton", {
 		Name = "MobileToggle",
 		AnchorPoint = Vector2.new(1, 1),
@@ -2386,7 +2387,7 @@ function Library:CreateWindow(cfg)
 		ZIndex = 100,
 		Parent = gui,
 	})
-	Corner(14, mobileToggle)
+	local mobileToggleCorner = Corner(14, mobileToggle)
 	local mobileToggleStroke = Create("UIStroke", {
 		Color = self.Config.Accent,
 		Thickness = 1.5,
@@ -2405,31 +2406,184 @@ function Library:CreateWindow(cfg)
 		BackgroundTransparency = 1,
 		Size = UDim2.fromScale(1, 1),
 		Text = "C",
-		TextSize = 18,
+		TextScaled = true,
 		FontFace = FONTS.Fredoka,
 		TextColor3 = self.Config.Accent,
 		ZIndex = 101,
 		Parent = mobileToggle,
 	}, "accentTexts")
+	local mobileToggleIconPad = Create("UIPadding", {
+		PaddingTop = UDim.new(0, 6),
+		PaddingBottom = UDim.new(0, 6),
+		PaddingLeft = UDim.new(0, 6),
+		PaddingRight = UDim.new(0, 6),
+		Parent = mobileToggleIcon,
+	})
 	State.mobileToggle = mobileToggle
+
+	-- Resize grip (top-left corner). Dragging this resizes the button.
+	local mobileResize = Create("TextButton", {
+		Name = "ResizeGrip",
+		AnchorPoint = Vector2.new(0, 0),
+		Position = UDim2.fromOffset(2, 2),
+		Size = UDim2.fromOffset(18, 18),
+		BackgroundColor3 = self.Config.Accent,
+		BackgroundTransparency = 0.35,
+		BorderSizePixel = 0,
+		Text = "",
+		AutoButtonColor = false,
+		ZIndex = 103,
+		Parent = mobileToggle,
+	})
+	Corner(6, mobileResize)
+	local mobileResizeStroke = Create("UIStroke", {
+		Color = theme.Stroke,
+		Thickness = 1,
+		Transparency = 0.35,
+		Parent = mobileResize,
+	})
+	Track("strokes", mobileResizeStroke)
+	local mobileResizeIcon = MakeText("TextLabel", {
+		BackgroundTransparency = 1,
+		Size = UDim2.fromScale(1, 1),
+		Text = "◢",
+		TextScaled = true,
+		FontFace = FONTS.UI,
+		TextColor3 = Color3.fromRGB(255, 255, 255),
+		ZIndex = 104,
+		Parent = mobileResize,
+	})
 
 	local function setMobileToggleOpenState(isOpen)
 		local targetTransparency = isOpen and 0.35 or 0.08
-		local iconText = isOpen and "C" or "C"
 		Animate(mobileToggle, { BackgroundTransparency = targetTransparency }, 0.15)
-		mobileToggleIcon.Text = iconText
+		mobileToggleIcon.Text = "C"
 		mobileToggleStroke.Transparency = isOpen and 0.45 or 0.15
 	end
 
-	mobileToggle.MouseButton1Click:Connect(function()
-		self:Toggle()
-		setMobileToggleOpenState(State.root and State.root.Visible)
+	local toggleDragging, toggleDragMoved = false, false
+	local toggleDragStart, toggleStartPos = Vector2.zero, Vector2.zero
+	local toggleDragConn, toggleEndConn
+	local toggleResizing = false
+	local toggleResizeConn, toggleResizeEndConn
+	local toggleHoverSize = nil -- nil means use current size (supports resized size)
+
+	local function clampMobileToggle(pos, size)
+		local cam = workspace.CurrentCamera
+		local vp = cam and cam.ViewportSize or Vector2.new(800, 600)
+		local inset = GuiService:GetGuiInset()
+		local minX, minY = 0, inset.Y
+		local maxX = math.max(vp.X - size.X, 0)
+		local maxY = math.max(vp.Y - size.Y, 0)
+		return Vector2.new(math.clamp(pos.X, minX, maxX), math.clamp(pos.Y, minY, maxY))
+	end
+
+	local function ensureToggleAbsolutePosition()
+		-- Convert from anchor-based position to absolute top-left offset so dragging works naturally.
+		local abs = mobileToggle.AbsolutePosition
+		local size = mobileToggle.AbsoluteSize
+		mobileToggle.AnchorPoint = Vector2.new(0, 0)
+		mobileToggle.Position = UDim2.fromOffset(abs.X, abs.Y)
+		mobileToggle.Size = UDim2.fromOffset(size.X, size.Y)
+		return abs, size
+	end
+
+	local function beginToggleDrag(input)
+		if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
+		if toggleResizing then return end
+		-- ignore presses on the resize grip (it handles its own drag)
+		local p = Vector2.new(input.Position.X, input.Position.Y)
+		local gripPos = mobileResize.AbsolutePosition
+		local gripSize = mobileResize.AbsoluteSize
+		if p.X >= gripPos.X - 2 and p.X <= gripPos.X + gripSize.X + 2
+			and p.Y >= gripPos.Y - 2 and p.Y <= gripPos.Y + gripSize.Y + 2 then
+			return
+		end
+		toggleDragging = true
+		toggleDragMoved = false
+		toggleDragStart = p
+		local absPos = ensureToggleAbsolutePosition()
+		toggleStartPos = absPos
+
+		if toggleDragConn then toggleDragConn:Disconnect() end
+		if toggleEndConn then toggleEndConn:Disconnect() end
+
+		toggleDragConn = UIS.InputChanged:Connect(function(changed)
+			if not toggleDragging then return end
+			if changed.UserInputType ~= Enum.UserInputType.MouseMovement and changed.UserInputType ~= Enum.UserInputType.Touch then return end
+			local delta = Vector2.new(changed.Position.X, changed.Position.Y) - toggleDragStart
+			if math.abs(delta.X) > 5 or math.abs(delta.Y) > 5 then
+				toggleDragMoved = true
+			end
+			local newPos = clampMobileToggle(toggleStartPos + delta, mobileToggle.AbsoluteSize)
+			mobileToggle.Position = UDim2.fromOffset(newPos.X, newPos.Y)
+		end)
+
+		toggleEndConn = UIS.InputEnded:Connect(function(changed)
+			if changed.UserInputType ~= Enum.UserInputType.MouseButton1 and changed.UserInputType ~= Enum.UserInputType.Touch then return end
+			toggleDragging = false
+			if toggleDragConn then toggleDragConn:Disconnect() toggleDragConn = nil end
+			if toggleEndConn then toggleEndConn:Disconnect() toggleEndConn = nil end
+			if not toggleDragMoved then
+				self:Toggle()
+				setMobileToggleOpenState(State.root and State.root.Visible)
+			end
+		end)
+	end
+
+	mobileToggle.InputBegan:Connect(beginToggleDrag)
+
+	-- Resize: drag the grip to change button size.
+	mobileResize.InputBegan:Connect(function(input)
+		if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
+		toggleResizing = true
+		toggleDragMoved = true -- prevent click-toggle after resize
+		local startInput = Vector2.new(input.Position.X, input.Position.Y)
+		local absPos, absSize = ensureToggleAbsolutePosition()
+		local startSize = absSize
+		local startPos = absPos
+
+		if toggleResizeConn then toggleResizeConn:Disconnect() end
+		if toggleResizeEndConn then toggleResizeEndConn:Disconnect() end
+
+		toggleResizeConn = UIS.InputChanged:Connect(function(changed)
+			if not toggleResizing then return end
+			if changed.UserInputType ~= Enum.UserInputType.MouseMovement and changed.UserInputType ~= Enum.UserInputType.Touch then return end
+			local delta = Vector2.new(changed.Position.X, changed.Position.Y) - startInput
+			-- Grip is top-left: dragging left/up grows, dragging right/down shrinks.
+			local newW = math.clamp(startSize.X - delta.X, 36, 96)
+			local newH = math.clamp(startSize.Y - delta.Y, 36, 96)
+			local newX = startPos.X + (startSize.X - newW)
+			local newY = startPos.Y + (startSize.Y - newH)
+			local clamped = clampMobileToggle(Vector2.new(newX, newY), Vector2.new(newW, newH))
+			mobileToggle.Size = UDim2.fromOffset(newW, newH)
+			mobileToggle.Position = UDim2.fromOffset(clamped.X, clamped.Y)
+			-- keep corner radius proportional
+			local radius = math.clamp(math.floor(math.min(newW, newH) * 0.28), 8, 24)
+			mobileToggleCorner.CornerRadius = UDim.new(0, radius)
+		end)
+
+		toggleResizeEndConn = UIS.InputEnded:Connect(function(changed)
+			if changed.UserInputType ~= Enum.UserInputType.MouseButton1 and changed.UserInputType ~= Enum.UserInputType.Touch then return end
+			toggleResizing = false
+			if toggleResizeConn then toggleResizeConn:Disconnect() toggleResizeConn = nil end
+			if toggleResizeEndConn then toggleResizeEndConn:Disconnect() toggleResizeEndConn = nil end
+		end)
 	end)
+
+	-- Subtle hover feedback (desktop only feel; harmless on mobile).
 	mobileToggle.MouseEnter:Connect(function()
-		Animate(mobileToggle, { Size = UDim2.fromOffset(46, 46) }, 0.12)
+		if toggleDragging or toggleResizing then return end
+		local s = mobileToggle.AbsoluteSize
+		toggleHoverSize = s
+		Animate(mobileToggle, { Size = UDim2.fromOffset(s.X + 2, s.Y + 2) }, 0.12)
 	end)
 	mobileToggle.MouseLeave:Connect(function()
-		Animate(mobileToggle, { Size = UDim2.fromOffset(44, 44) }, 0.12)
+		if toggleDragging or toggleResizing then return end
+		if toggleHoverSize then
+			Animate(mobileToggle, { Size = UDim2.fromOffset(toggleHoverSize.X, toggleHoverSize.Y) }, 0.12)
+			toggleHoverSize = nil
+		end
 	end)
 
 	local bgImage = Create("ImageLabel", {
